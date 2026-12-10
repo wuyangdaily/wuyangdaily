@@ -327,24 +327,10 @@ format_container_status() {
     elif [[ "$status" == Exited* ]]; then
         echo "🔴 已停止"
     elif [[ "$status" == Created* ]]; then
-        status="${status/Created/已创建}"
-        status="${status//seconds ago/秒前}"
-        status="${status//minutes ago/分钟前}"
-        status="${status//hours ago/小时前}"
-        status="${status//days ago/天前}"
-        status="${status//weeks ago/周前}"
-        status="${status//months ago/月前}"
-        status="${status//years ago/年前}"
+        status=$(localize_time_ago "${status/Created/已创建}")
         echo "🟡 $status"
     elif [[ "$status" == Restarting* ]]; then
-        status="${status/Restarting/重启中}"
-        status="${status//seconds ago/秒前}"
-        status="${status//minutes ago/分钟前}"
-        status="${status//hours ago/小时前}"
-        status="${status//days ago/天前}"
-        status="${status//weeks ago/周前}"
-        status="${status//months ago/月前}"
-        status="${status//years ago/年前}"
+        status=$(localize_time_ago "${status/Restarting/重启中}")
         echo "🟡 $status"
     elif [[ "$status" == Paused* ]]; then
         echo "🟡 已暂停"
@@ -990,6 +976,64 @@ remove_docker_data_dirs() {
     rm -rf /var/lib/docker /var/lib/containerd
 }
 
+# 下载文件，带重试与超时（各下载点共用）
+# 用法：download <url> <输出文件>，失败返回非零
+download() {
+    local url=$1
+    local output=$2
+    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 "$url" -o "$output"
+}
+
+# 内核更新后提示重启（更新流程各发行版分支共用）
+reboot_if_kernel_updated() {
+    if [ -f /var/run/reboot-required ]; then
+        echo "⚠️ 检测到内核更新，5 秒后自动重启，按 Ctrl+C 取消..."
+        sleep 5
+        sync
+        reboot
+    fi
+}
+
+# 把英文相对时间翻译为中文（容器状态格式化共用）
+localize_time_ago() {
+    local s="$1"
+    s="${s//seconds ago/秒前}"
+    s="${s//minutes ago/分钟前}"
+    s="${s//hours ago/小时前}"
+    s="${s//days ago/天前}"
+    s="${s//weeks ago/周前}"
+    s="${s//months ago/月前}"
+    s="${s//years ago/年前}"
+    echo "$s"
+}
+
+# APT 安装 Docker 组件（docker_apt_operation 正常路径与公钥修复重试路径共用）
+apt_install_docker() {
+    DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        -o Dpkg::Options::="--force-confdef" \
+        -o Dpkg::Options::="--force-confold" \
+        docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin >/dev/null 2>&1
+}
+
+# APT 升级全部软件包并清理依赖（正常路径与公钥修复重试路径共用）
+# 参数：$1=升级日志文件；成功返回 0，失败返回 1（调用方自行打印失败详情）
+apt_upgrade_all() {
+    local log="$1"
+    set +e
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
+        -o Dpkg::Options::="--force-confdef" \
+        -o Dpkg::Options::="--force-confold" 2>&1 | tee "$log"
+    local upgrade_status=${PIPESTATUS[0]}
+    set -e
+    if [ "$upgrade_status" -eq 0 ]; then
+        echo -e "\n🧹 自动清理不需要的依赖包..."
+        apt-get autoremove -y -qq 2>/dev/null || true
+        dpkg -l 2>/dev/null | awk '/^rc/ {print $2}' | xargs -r apt purge -y >/dev/null 2>&1 || true
+        return 0
+    fi
+    return 1
+}
+
 # Docker 安装/更新（APT 系列）
 docker_apt_operation() {
     local op="$1"
@@ -1021,7 +1065,7 @@ docker_apt_operation() {
 
         if [[ "$src" == "https://download.docker.com/linux/ubuntu" ]] || [[ "$src" == "https://download.docker.com/linux/debian" ]]; then
             KEYRING="/etc/apt/keyrings/docker.asc"
-            if curl -fsSL "$src/gpg" -o "$KEYRING" 2>/dev/null; then
+            if download "$src/gpg" "$KEYRING" 2>/dev/null; then
                 chmod a+r "$KEYRING" || true
                 echo "deb [arch=$(dpkg --print-architecture) signed-by=$KEYRING] $src $codename stable" > /etc/apt/sources.list.d/docker.list
             else
@@ -1030,7 +1074,7 @@ docker_apt_operation() {
             fi
         else
             KEYRING="/etc/apt/keyrings/docker.gpg"
-            if curl -fsSL "$src/gpg" -o /tmp/docker.gpg 2>/dev/null; then
+            if download "$src/gpg" /tmp/docker.gpg 2>/dev/null; then
                 gpg --dearmor -o "$KEYRING" < /tmp/docker.gpg 2>/dev/null || true
                 rm -f /tmp/docker.gpg
                 chmod a+r "$KEYRING" || true
@@ -1047,10 +1091,7 @@ docker_apt_operation() {
         if [ "$apt_update_status" -eq 0 ]; then
             if [ "$op" = "install" ]; then
                 echo "📦 正在安装 Docker 组件..."
-                if DEBIAN_FRONTEND=noninteractive apt-get install -y \
-                    -o Dpkg::Options::="--force-confdef" \
-                    -o Dpkg::Options::="--force-confold" \
-                    docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin >/dev/null 2>&1; then
+                if apt_install_docker; then
                     echo "✅ 成功从源 $src 安装 Docker"
                     rm -f "$apt_update_log" "$apt_upgrade_log"
                     return 0
@@ -1061,17 +1102,7 @@ docker_apt_operation() {
             else
                 if apt-cache madison docker-ce 2>/dev/null | grep -qF "$src"; then
                     echo -e "\n📦 正在升级系统所有软件包..."
-                    set +e
-                    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
-                        -o Dpkg::Options::="--force-confdef" \
-                        -o Dpkg::Options::="--force-confold" 2>&1 | tee "$apt_upgrade_log"
-                    local upgrade_status=${PIPESTATUS[0]}
-                    set -e
-
-                    if [ "$upgrade_status" -eq 0 ]; then
-                        echo -e "\n🧹 自动清理不需要的依赖包..."
-                        apt-get autoremove -y -qq 2>/dev/null || true
-                        dpkg -l 2>/dev/null | awk '/^rc/ {print $2}' | xargs -r apt purge -y >/dev/null 2>&1 || true
+                    if apt_upgrade_all "$apt_upgrade_log"; then
                         echo -e "\n✅ 成功从源 $src 更新系统及 Docker"
                         rm -f "$apt_update_log" "$apt_upgrade_log"
                         return 0
@@ -1094,17 +1125,14 @@ docker_apt_operation() {
             if grep -q "NO_PUBKEY" "$apt_update_log"; then
                 missing_key=$(grep -oP 'NO_PUBKEY\s+\K[0-9A-F]+' "$apt_update_log" | head -1)
                 echo "🔑 缺少公钥 $missing_key，尝试自动导入..."
-                curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor > /etc/apt/keyrings/docker.gpg 2>/dev/null
+                curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor > /etc/apt/keyrings/docker.gpg 2>/dev/null
                 if [ -s /etc/apt/keyrings/docker.gpg ]; then
                     echo "✅ 重新导入公钥成功"
                     apt update 2>&1 | tee "$apt_update_log"
                     local retry_status=${PIPESTATUS[0]}
                     if [ "$retry_status" -eq 0 ]; then
                         if [ "$op" = "install" ]; then
-                            if DEBIAN_FRONTEND=noninteractive apt-get install -y \
-                                -o Dpkg::Options::="--force-confdef" \
-                                -o Dpkg::Options::="--force-confold" \
-                                docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin >/dev/null 2>&1; then
+                            if apt_install_docker; then
                                 echo "✅ 成功从源 $src 安装 Docker"
                                 rm -f "$apt_update_log" "$apt_upgrade_log"
                                 return 0
@@ -1112,15 +1140,7 @@ docker_apt_operation() {
                                 echo "⚠️ 公钥修复后安装仍然失败，尝试下一个源"
                             fi
                         else
-                            set +e
-                            DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
-                                -o Dpkg::Options::="--force-confdef" \
-                                -o Dpkg::Options::="--force-confold" 2>&1 | tee "$apt_upgrade_log"
-                            local retry_upgrade_status=${PIPESTATUS[0]}
-                            set -e
-                            if [ "$retry_upgrade_status" -eq 0 ]; then
-                                apt-get autoremove -y -qq 2>/dev/null || true
-                                dpkg -l 2>/dev/null | awk '/^rc/ {print $2}' | xargs -r apt purge -y >/dev/null 2>&1 || true
+                            if apt_upgrade_all "$apt_upgrade_log"; then
                                 echo "✅ 成功从源 $src 更新系统及 Docker"
                                 rm -f "$apt_update_log" "$apt_upgrade_log"
                                 return 0
@@ -1151,76 +1171,50 @@ docker_apt_operation() {
 docker_yum_operation() {
     local op="$1"
     local src
-    local dnf_upgrade_log="/tmp/dnf_upgrade.log"
-    local yum_upgrade_log="/tmp/yum_upgrade.log"
+    local pkg_upgrade_log="/tmp/pkg_upgrade.log"
+    # dnf 与 yum 的命令基本一致（dnf 用 upgrade，yum 用 update），用变量统一，避免两套重复分支
+    local pkg_mgr upgrade_cmd
+    if command -v dnf >/dev/null 2>&1; then
+        pkg_mgr=dnf
+        upgrade_cmd=upgrade
+    else
+        pkg_mgr=yum
+        upgrade_cmd=update
+    fi
 
     for src in "${SOURCES[@]}"; do
         echo "🔍 尝试使用源: $src"
         rm -f /etc/yum.repos.d/docker-ce.repo
-        if curl -fsSL "$src/docker-ce.repo" -o /etc/yum.repos.d/docker-ce.repo 2>/dev/null; then
-            if command -v dnf >/dev/null 2>&1; then
-                if [ "$op" = "install" ]; then
-                    if dnf -y install docker-ce docker-ce-cli containerd.io docker-compose-plugin >/dev/null 2>&1; then
-                        echo "✅ 成功从源 $src 安装 Docker"
-                        return 0
-                    else
-                        echo "⚠️ 源 $src 安装失败，尝试下一个"
-                    fi
+        if download "$src/docker-ce.repo" /etc/yum.repos.d/docker-ce.repo 2>/dev/null; then
+            if [ "$op" = "install" ]; then
+                if "$pkg_mgr" -y install docker-ce docker-ce-cli containerd.io docker-compose-plugin >/dev/null 2>&1; then
+                    echo "✅ 成功从源 $src 安装 Docker"
+                    return 0
                 else
-                    if dnf makecache -y 2>/dev/null && dnf list docker-ce &>/dev/null; then
-                        echo -e "\n📦 正在升级系统所有软件包..."
-                        set +e
-                        dnf upgrade -y 2>&1 | tee "$dnf_upgrade_log"
-                        local dnf_status=${PIPESTATUS[0]}
-                        set -e
-                        if [ "$dnf_status" -eq 0 ]; then
-                            echo -e "\n🧹 自动清理不需要的依赖包..."
-                            dnf autoremove -y 2>/dev/null || true
-                            echo -e "\n✅ 成功从源 $src 更新系统及 Docker"
-                            rm -f "$dnf_upgrade_log" "$yum_upgrade_log"
-                            return 0
-                        else
-                            echo "⚠️ 系统升级失败（不是源的问题）。错误详情："
-                            tail -n 20 "$dnf_upgrade_log"
-                            echo "💡 请手动修复后重试"
-                            rm -f "$dnf_upgrade_log" "$yum_upgrade_log"
-                            return 1
-                        fi
-                    else
-                        echo "⚠️ 源 $src 未提供 docker-ce 包或 makecache 失败"
-                    fi
+                    echo "⚠️ 源 $src 安装失败，尝试下一个"
                 fi
             else
-                if [ "$op" = "install" ]; then
-                    if yum -y install docker-ce docker-ce-cli containerd.io docker-compose-plugin >/dev/null 2>&1; then
-                        echo "✅ 成功从源 $src 安装 Docker"
+                if "$pkg_mgr" makecache -y 2>/dev/null && "$pkg_mgr" list docker-ce &>/dev/null; then
+                    echo -e "\n📦 正在升级系统所有软件包..."
+                    set +e
+                    "$pkg_mgr" "$upgrade_cmd" -y 2>&1 | tee "$pkg_upgrade_log"
+                    local pkg_status=${PIPESTATUS[0]}
+                    set -e
+                    if [ "$pkg_status" -eq 0 ]; then
+                        echo -e "\n🧹 自动清理不需要的依赖包..."
+                        "$pkg_mgr" autoremove -y 2>/dev/null || true
+                        echo -e "\n✅ 成功从源 $src 更新系统及 Docker"
+                        rm -f "$pkg_upgrade_log"
                         return 0
                     else
-                        echo "⚠️ 源 $src 安装失败，尝试下一个"
+                        echo "⚠️ 系统升级失败（不是源的问题）。错误详情："
+                        tail -n 20 "$pkg_upgrade_log"
+                        echo "💡 请手动修复后重试"
+                        rm -f "$pkg_upgrade_log"
+                        return 1
                     fi
                 else
-                    if yum makecache -y 2>/dev/null && yum list docker-ce &>/dev/null; then
-                        echo -e "\n📦 正在升级系统所有软件包..."
-                        set +e
-                        yum update -y 2>&1 | tee "$yum_upgrade_log"
-                        local yum_status=${PIPESTATUS[0]}
-                        set -e
-                        if [ "$yum_status" -eq 0 ]; then
-                            echo -e "\n🧹 自动清理不需要的依赖包..."
-                            yum autoremove -y 2>/dev/null || true
-                            echo -e "\n✅ 成功从源 $src 更新系统及 Docker"
-                            rm -f "$dnf_upgrade_log" "$yum_upgrade_log"
-                            return 0
-                        else
-                            echo "⚠️ 系统升级失败（不是源的问题）。错误详情："
-                            tail -n 20 "$yum_upgrade_log"
-                            echo "💡 请手动修复后重试"
-                            rm -f "$dnf_upgrade_log" "$yum_upgrade_log"
-                            return 1
-                        fi
-                    else
-                        echo "⚠️ 源 $src 未提供 docker-ce 包或 makecache 失败"
-                    fi
+                    echo "⚠️ 源 $src 未提供 docker-ce 包或 makecache 失败"
                 fi
             fi
         else
@@ -1228,6 +1222,17 @@ docker_yum_operation() {
         fi
     done
     return 1
+}
+
+# 清理 Arch 孤立依赖包（docker_other_operation 的 arch 分支用）
+cleanup_arch_orphans() {
+    local orphan_pkgs
+    orphan_pkgs=$(pacman -Qdtq 2>/dev/null || true)
+    if [ -n "$orphan_pkgs" ]; then
+        local -a pkgs
+        read -ra pkgs <<< "$orphan_pkgs"
+        pacman -Rns "${pkgs[@]}" --noconfirm 2>/dev/null || true
+    fi
 }
 
 # Arch/SUSE/Alpine
@@ -1242,11 +1247,7 @@ docker_other_operation() {
             fi
             enable_docker_service
             echo "🧹 自动清理不需要的依赖包..."
-            local orphan_pkgs
-            orphan_pkgs=$(pacman -Qdtq 2>/dev/null || true)
-            if [ -n "$orphan_pkgs" ]; then
-                pacman -Rns $orphan_pkgs --noconfirm 2>/dev/null || true
-            fi
+            cleanup_arch_orphans
             echo "✅ 操作完成"
             return 0
             ;;
@@ -1447,12 +1448,7 @@ update_docker() {
             docker_other_operation "update"
             systemctl restart docker 2>/dev/null || true
             show_versions
-            if [ -f /var/run/reboot-required ]; then
-                echo "⚠️ 检测到内核更新，5 秒后自动重启，按 Ctrl+C 取消..."
-                sleep 5
-                sync
-                reboot
-            fi
+            reboot_if_kernel_updated
             echo "✅ 系统及 Docker 更新完成"
             return 0
             ;;
@@ -1464,12 +1460,7 @@ update_docker() {
             systemctl restart docker 2>/dev/null || true
             echo "✅ 系统及 Docker 更新完成"
             show_versions
-            if [ -f /var/run/reboot-required ]; then
-                echo "⚠️ 检测到内核更新，5 秒后自动重启，按 Ctrl+C 取消..."
-                sleep 5
-                sync
-                reboot
-            fi
+            reboot_if_kernel_updated
             return 0
         else
             echo "⚠️ 更新失败，请查看上方错误详情"
@@ -1483,12 +1474,7 @@ update_docker() {
             systemctl restart docker 2>/dev/null || true
             echo "✅ 系统及 Docker 更新完成"
             show_versions
-            if [ -f /var/run/reboot-required ]; then
-                echo "⚠️ 检测到内核更新，5 秒后自动重启，按 Ctrl+C 取消..."
-                sleep 5
-                sync
-                reboot
-            fi
+            reboot_if_kernel_updated
             return 0
         else
             echo "⚠️ 更新失败，请查看上方错误详情"
@@ -2066,18 +2052,25 @@ update_selected_containers() {
     selected=$(select_containers multi "📦 请选择要更新的容器：") || return
     [ -z "$selected" ] && return
 
+    ensure_cmd jq || { echo "⚠️ jq 未安装，无法解析容器信息"; pause_return; return; }
     check_runlike || { echo "⚠️ runlike 镜像拉取失败，无法重建容器"; pause_return; return; }
 
     for name in $selected; do
         echo "🔄 处理容器: $name"
 
-        if docker inspect -f "{{ index .Config.Labels \"${COMPOSE_PROJECT_LABEL}\"}}" "$name" 2>/dev/null | grep -q .; then
+        # 一次 inspect 取出 compose 标签、镜像名和镜像 ID，避免每个容器调 3 次 docker inspect
+        local inspect_json
+        inspect_json=$(docker inspect "$name" 2>/dev/null) || {
+            echo "   ⚠️ 无法获取容器信息，跳过"
+            continue
+        }
+        if [ -n "$(echo "$inspect_json" | jq -r --arg k "$COMPOSE_PROJECT_LABEL" '.[0].Config.Labels[$k] // empty')" ]; then
             echo "   ⚠️ 容器 $name 是由 Docker Compose 管理的，请使用菜单 「更新 Compose 服务」 进行更新。"
             continue
         fi
 
         local image
-        image=$(docker inspect -f '{{.Config.Image}}' "$name" 2>/dev/null)
+        image=$(echo "$inspect_json" | jq -r '.[0].Config.Image // empty')
         if [ -z "$image" ]; then
             echo "   ⚠️ 无法获取容器镜像，跳过"
             continue
@@ -2090,7 +2083,7 @@ update_selected_containers() {
 
         local old_id
         local new_id
-        old_id=$(docker inspect -f '{{.Image}}' "$name" 2>/dev/null)
+        old_id=$(echo "$inspect_json" | jq -r '.[0].Image // empty')
         new_id=$(docker inspect -f '{{.Id}}' "$image" 2>/dev/null)
         if [ "$old_id" != "$new_id" ]; then
             echo "   镜像已更新，准备重建容器..."
@@ -2148,6 +2141,7 @@ uninstall_selected_containers() {
     local all_networks=()
     declare -A container_binds
 
+    ensure_cmd jq || { echo "⚠️ jq 未安装，无法解析容器信息"; pause_return; return; }
     echo "🔍 正在分析容器关联资源..."
     for cn in "${containers[@]}"; do
         if ! container_exists "$cn"; then
@@ -2155,18 +2149,22 @@ uninstall_selected_containers() {
             continue
         fi
 
+        # 一次 inspect 取出镜像、卷、绑定目录和网络，避免每个容器调 4 次 docker inspect
+        local inspect_json
+        inspect_json=$(docker inspect "$cn" 2>/dev/null) || continue
+
         local img
-        img=$(get_container_image "$cn")
+        img=$(echo "$inspect_json" | jq -r '.[0].Config.Image // empty')
         [ -n "$img" ] && all_images+=("$img")
 
         local vols
-        vols=$(docker inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{"\n"}}{{end}}{{end}}' "$cn" 2>/dev/null)
+        vols=$(echo "$inspect_json" | jq -r '.[0].Mounts // [] | .[] | select(.Type == "volume") | .Name')
         for v in $vols; do
             all_volumes+=("$v")
         done
 
         local binds
-        binds=$(docker inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{"\n"}}{{end}}{{end}}' "$cn" 2>/dev/null)
+        binds=$(echo "$inspect_json" | jq -r '.[0].Mounts // [] | .[] | select(.Type == "bind") | .Source')
         if [ -n "$binds" ]; then
             local bind_list=""
             for b in $binds; do
@@ -2176,7 +2174,7 @@ uninstall_selected_containers() {
         fi
 
         local nets
-        nets=$(docker inspect -f '{{range $net, $conf := .NetworkSettings.Networks}}{{$net}}{{"\n"}}{{end}}' "$cn" 2>/dev/null)
+        nets=$(echo "$inspect_json" | jq -r '.[0].NetworkSettings.Networks // {} | keys[]')
         for n in $nets; do
             case "$n" in
                 bridge|host|none) continue ;;
@@ -2772,7 +2770,7 @@ install_1panel() {
 
     local tmp_script
     tmp_script=$(mktemp)
-    if ! curl -fsSL https://resource.fit2cloud.com/1panel/package/v2/quick_start.sh -o "$tmp_script"; then
+    if ! download https://resource.fit2cloud.com/1panel/package/v2/quick_start.sh "$tmp_script"; then
         echo "⚠️ 下载 1Panel 安装脚本失败，请检查网络"
         rm -f "$tmp_script"
         return 1
@@ -2801,9 +2799,17 @@ update_1panel() {
 
     local tmp_output
     tmp_output=$(mktemp)
+    local tmp_script
+    tmp_script=$(mktemp)
     local exit_code=0
 
-    if curl -fsSL "$upgrade_script" | bash > "$tmp_output" 2>&1; then
+    # 先下载到本地再执行，避免管道直通执行远端脚本，也避免下载失败时执行空内容
+    if ! download "$upgrade_script" "$tmp_script"; then
+        echo "⚠️ 更新脚本下载失败，请检查网络后重试"
+        rm -f "$tmp_script" "$tmp_output"
+        return 1
+    fi
+    if bash "$tmp_script" > "$tmp_output" 2>&1; then
         exit_code=0
     else
         exit_code=$?
@@ -2834,13 +2840,13 @@ update_1panel() {
         echo "✅ 1Panel 更新完成"
     else
         echo "⚠️ 升级失败，请手动执行以下命令："
-        echo "  curl -fsSL $upgrade_script | bash"
+        echo "  curl -fsSL $upgrade_script -o /tmp/1panel_upgrade.sh && bash /tmp/1panel_upgrade.sh"
         echo "或参考官方文档：https://1panel.cn/docs/installation/upgrade/"
         echo "错误详情："
-        cat "$tmp_output" | tail -10
+        tail -10 "$tmp_output"
     fi
 
-    rm -f "$tmp_output"
+    rm -f "$tmp_script" "$tmp_output"
 }
 
 uninstall_1panel() {
@@ -3017,30 +3023,38 @@ uninstall_1panel() {
 }
 
 # ===================== 主菜单选项 9：Caddy 管理 =====================
+# 解析当前系统架构为 Caddy 发布包的架构名（安装与更新共用）
+# 成功时输出架构名，失败时打印提示并返回 1
+get_caddy_arch() {
+    local arch
+    arch=$(uname -m)
+    case "$arch" in
+        x86_64) echo "amd64" ;;
+        aarch64|arm64) echo "arm64" ;;
+        armv7l) echo "armv7" ;;
+        *) echo "⚠️ 不支持的架构: $arch" >&2; return 1 ;;
+    esac
+}
+
+# 获取 Caddy 最新版本号（安装与更新共用）
+# 成功时输出如 v2.8.0，失败返回 1
+get_caddy_latest_version() {
+    local ver
+    ver=$(curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 https://api.github.com/repos/caddyserver/caddy/releases/latest | jq -r '.tag_name')
+    if [ -z "$ver" ] || [ "$ver" = "null" ]; then
+        return 1
+    fi
+    echo "$ver"
+}
+
 install_caddy() {
 echo "🚀 正在安装 Caddy Web 服务器..."
 
-ARCH=$(uname -m)
+ARCH=$(get_caddy_arch) || return 1
 
-case "$ARCH" in
-    x86_64)
-        ARCH="amd64"
-        ;;
-    aarch64)
-        ARCH="arm64"
-        ;;
-    armv7l)
-        ARCH="armv7"
-        ;;
-    *)
-        echo "⚠️ 不支持的架构: $ARCH"
-        return 1
-        ;;
-esac
+LATEST_VERSION=$(get_caddy_latest_version || true)
 
-LATEST_VERSION=$(curl -s https://api.github.com/repos/caddyserver/caddy/releases/latest | jq -r .tag_name || true)
-
-if [ -z "$LATEST_VERSION" ] || [ "$LATEST_VERSION" = "null" ]; then
+if [ -z "$LATEST_VERSION" ]; then
     echo "⚠️ 获取最新版本失败，使用默认版本 ${CADDY_DEFAULT_VERSION}"
     LATEST_VERSION="${CADDY_DEFAULT_VERSION}"
 fi
@@ -3058,7 +3072,7 @@ if ! cd "$TMP_DIR"; then
     return 1
 fi
 
-curl -fsSL "$DOWNLOAD_URL" -o caddy.tar.gz || {
+download "$DOWNLOAD_URL" caddy.tar.gz || {
 
     echo "❌ Caddy 下载失败"
 
@@ -3219,11 +3233,8 @@ update_caddy() {
     echo "当前版本: $CURRENT_VERSION"
 
     local LATEST_VERSION
-    LATEST_VERSION=$(curl -fsSL https://api.github.com/repos/caddyserver/caddy/releases/latest | jq -r '.tag_name')
-    if [ -z "$LATEST_VERSION" ] || [ "$LATEST_VERSION" = "null" ]; then
-        echo "⚠️ 获取最新版本失败"
-        return 1
-    fi
+    # 注意：直接赋值失败会在 set -e 下退出脚本，所以用 || 保护
+    LATEST_VERSION=$(get_caddy_latest_version) || { echo "⚠️ 获取最新版本失败"; return 1; }
     echo "最新版本: $LATEST_VERSION"
 
     if [ "$CURRENT_VERSION" = "$LATEST_VERSION" ]; then
@@ -3232,13 +3243,7 @@ update_caddy() {
     fi
 
     local ARCH
-    ARCH=$(uname -m)
-    case "$ARCH" in
-        x86_64)        ARCH="amd64" ;;
-        aarch64|arm64) ARCH="arm64" ;;
-        armv7l)        ARCH="armv7" ;;
-        *) echo "⚠️ 不支持的架构: $ARCH"; return 1 ;;
-    esac
+    ARCH=$(get_caddy_arch) || return 1
 
     local TMP_DIR
     TMP_DIR=$(mktemp -d)
@@ -3248,7 +3253,7 @@ update_caddy() {
     fi
 
     echo "📥 下载 Caddy ${LATEST_VERSION}..."
-    if ! curl -fsSL "https://github.com/caddyserver/caddy/releases/download/${LATEST_VERSION}/caddy_${LATEST_VERSION#v}_linux_${ARCH}.tar.gz" -o caddy.tar.gz; then
+    if ! download "https://github.com/caddyserver/caddy/releases/download/${LATEST_VERSION}/caddy_${LATEST_VERSION#v}_linux_${ARCH}.tar.gz" caddy.tar.gz; then
         echo "⚠️ 下载失败"
         rm -rf "$TMP_DIR"
         return 1
@@ -4536,6 +4541,7 @@ docker_health_report() {
         pause_return
         return 1
     }
+    ensure_cmd jq || { echo "⚠️ jq 未安装，无法解析容器信息"; pause_return; return 1; }
 
     clear
     echo "📊 Docker 健康报告"
@@ -4561,13 +4567,15 @@ docker_health_report() {
     table_lines+=("$(printf "%-20s %-22s %-30s %-12s %-12s %-10s" "NAME" "STATUS" "IMAGE" "UPTIME" "RESTARTS" "HEALTH")")
     table_lines+=("--------------------------------------------------------------------------------------------------------------")
 
-    while IFS= read -r name; do
-        status_raw=$(docker ps -a --filter "name=$name" --format "{{.Status}}" 2>/dev/null)
+    while IFS=$'\t' read -r name status_raw; do
         status_display=$(format_container_status "$status_raw")
 
-        state=$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null)
+        # 一次 inspect 取出状态、启动时间、重启次数、镜像和健康状态，避免每个容器调 5 次 docker inspect
+        local inspect_json
+        inspect_json=$(docker inspect "$name" 2>/dev/null) || continue
+        state=$(echo "$inspect_json" | jq -r '.[0].State.Status // empty')
         if [ "$state" = "running" ]; then
-            started=$(docker inspect -f '{{.State.StartedAt}}' "$name" 2>/dev/null)
+            started=$(echo "$inspect_json" | jq -r '.[0].State.StartedAt // empty')
             started=$(date -d "$started" +%s 2>/dev/null || echo 0)
             now=$(date +%s)
             uptime_seconds=$((now - started))
@@ -4584,14 +4592,14 @@ docker_health_report() {
             uptime="stopped"
         fi
 
-        restart_count=$(docker inspect -f '{{.RestartCount}}' "$name" 2>/dev/null)
-        image=$(docker inspect -f '{{.Config.Image}}' "$name" 2>/dev/null)
-        health=$(docker inspect -f '{{.State.Health.Status}}' "$name" 2>/dev/null)
+        restart_count=$(echo "$inspect_json" | jq -r '.[0].RestartCount // 0')
+        image=$(echo "$inspect_json" | jq -r '.[0].Config.Image // empty')
+        health=$(echo "$inspect_json" | jq -r '.[0].State.Health.Status // empty')
         [ -z "$health" ] && health="none"
 
         line=$(printf "%-20s %-22s %-30s %-12s %-12s %-10s" "$name" "$status_display" "$image" "$uptime" "$restart_count" "$health")
         table_lines+=("$line")
-    done < <(docker ps -a --format "{{.Names}}")
+    done < <(docker ps -a --format "{{.Names}}\t{{.Status}}")
 
     printf '%s\n' "${table_lines[@]}"
     echo "--------------------------------------------------------------------------------------------------------------"
@@ -4990,14 +4998,20 @@ container_network_menu() {
 
         case $net_opt in
             1)
-                echo "📋 容器 IP 地址列表:"
-                echo "---------------------------------------------------"
-                docker ps -q | while IFS= read -r cid; do
-                    name=$(docker inspect -f '{{.Name}}' "$cid" | sed 's/^\///')
-                    ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$cid")
-                    echo "$name : ${ip:-未连接}"
-                done
-                echo "---------------------------------------------------"
+                if ensure_cmd jq; then
+                    echo "📋 容器 IP 地址列表:"
+                    echo "---------------------------------------------------"
+                    docker ps -q | while IFS= read -r cid; do
+                        # 一次 inspect 同时取容器名和 IP，避免每个容器调 2 次 docker inspect
+                        inspect_json=$(docker inspect "$cid" 2>/dev/null) || continue
+                        name=$(echo "$inspect_json" | jq -r '.[0].Name // empty' | sed 's/^\///')
+                        ip=$(echo "$inspect_json" | jq -r '[(.[0].NetworkSettings.Networks // {})[].IPAddress] | join("")')
+                        echo "$name : ${ip:-未连接}"
+                    done
+                    echo "---------------------------------------------------"
+                else
+                    echo "⚠️ jq 未安装，无法查看 IP"
+                fi
                 pause_return
                 ;;
             2)
@@ -5908,7 +5922,7 @@ esac
 MEM_INFO=$(free -m | awk '/^Mem:|^内存：/{total=$2; used=$2-$4-$6; printf "%dM / %.2fG (%.2f%%)", used, total/1024, used*100/total}')
 DISK_INFO=$(df -h / | awk 'NR==2 {gsub(/G/,"",$3); gsub(/G/,"",$2); gsub(/%/,"",$5); printf "%.2fG / %.2fG (%.1f%%)", $3, $2, $5}')
 DISK_PERCENT=$(df / | awk 'NR==2 {print $5}' | sed 's/%//')
-UPTIME=$(cat /proc/uptime | awk -F. '{run_days=int($1 / 86400);run_hours=int(($1 % 86400) / 3600);run_minutes=int(($1 % 3600) / 60); if (run_days > 0) printf("%d天 ", run_days); if (run_hours > 0) printf("%d时 ", run_hours); printf("%d分\n", run_minutes)}')
+UPTIME=$(awk -F. '{run_days=int($1 / 86400);run_hours=int(($1 % 86400) / 3600);run_minutes=int(($1 % 3600) / 60); if (run_days > 0) printf("%d天 ", run_days); if (run_hours > 0) printf("%d时 ", run_hours); printf("%d分\n", run_minutes)}' /proc/uptime)
 LAST_UPDATE=$(stat -c %y /var/log/apt/history.log 2>/dev/null | cut -d '.' -f1 || echo "Unknown")
 CPU_USAGE=$(LANG=C top -bn1 | awk -F',' '/Cpu\(s\)/ {for(i=1;i<=NF;i++){if($i ~ /id/){gsub(/[^0-9.]/,"",$i); idle=$i}} printf "%.2f%%", 100 - idle}')
 
