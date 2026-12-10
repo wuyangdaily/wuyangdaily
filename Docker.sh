@@ -3065,7 +3065,7 @@ uninstall_1panel() {
 
     if systemctl cat 1panel-core &>/dev/null 2>&1; then
         local workdir
-        workdir=$(systemctl cat 1panel-core 2>/dev/null | grep -E '^WorkingDirectory=' | head -n1 | cut -d= -f2)
+        workdir=$(systemctl cat 1panel-core 2>/dev/null | grep -E '^WorkingDirectory=' | head -n1 | cut -d= -f2 || true)
         if [ -n "$workdir" ] && [ -d "$workdir" ]; then
             install_dir="$workdir"
         fi
@@ -3073,7 +3073,7 @@ uninstall_1panel() {
 
     if [ -z "$install_dir" ] && systemctl cat 1panel-core &>/dev/null 2>&1; then
         local exec_line exec_path real_exec
-        exec_line=$(systemctl cat 1panel-core 2>/dev/null | grep -E '^ExecStart=' | head -n1)
+        exec_line=$(systemctl cat 1panel-core 2>/dev/null | grep -E '^ExecStart=' | head -n1 || true)
         if [ -n "$exec_line" ]; then
             exec_path=$(echo "$exec_line" | sed -E 's/^ExecStart=//; s/^[-@]//' | awk '{print $1}')
             if [ -n "$exec_path" ]; then
@@ -3085,7 +3085,7 @@ uninstall_1panel() {
 
     if [ -z "$install_dir" ] && command -v 1pctl &>/dev/null; then
         local pctl_path parsed
-        pctl_path=$(readlink -f "$(command -v 1pctl)" 2>/dev/null)
+        pctl_path=$(readlink -f "$(command -v 1pctl)" 2>/dev/null || true)
         if [ -n "$pctl_path" ] && [ -f "$pctl_path" ]; then
             parsed=$(grep -oE '(INSTALL_DIR|BASE_DIR)=[^[:space:]]+' "$pctl_path" 2>/dev/null | head -n1 | cut -d= -f2 | tr -d '"'"'"'')
             if [ -n "$parsed" ] && [ -d "$parsed" ]; then
@@ -4423,7 +4423,7 @@ for port in $ports; do
     echo "📌 端口: $port"
 
     if command -v docker >/dev/null 2>&1; then
-        DOCKER=$(docker ps --format "{{.Names}}\t{{.Ports}}" 2>/dev/null | grep -F ":$port->")
+        DOCKER=$(docker ps --format "{{.Names}}\t{{.Ports}}" 2>/dev/null | grep -F ":$port->" || true)
         if [ -n "$DOCKER" ]; then
             CONTAINER=$(echo "$DOCKER" | awk '{print $1}')
             read -r -p "🐳 Docker 占用, 是否停止容器 $CONTAINER ? (Y/N): " yn
@@ -4440,13 +4440,13 @@ for port in $ports; do
         fi
     fi
 
-    PIDS=$(lsof -t -i ":$port" -sTCP:LISTEN 2>/dev/null | tr '\n' ' ')
+    PIDS=$(lsof -t -i ":$port" -sTCP:LISTEN 2>/dev/null | tr '\n' ' ' || true)
     if [ -n "$PIDS" ]; then
         echo "📋 以下进程占用端口 $port："
         echo "------------------------------------------------------------"
         printf "%-10s %-12s %s\n" "PID" "用户" "命令"
         for pid in $PIDS; do
-            PROC_INFO=$(ps -p "$pid" -o pid,user,cmd --no-headers 2>/dev/null)
+            PROC_INFO=$(ps -p "$pid" -o pid,user,cmd --no-headers 2>/dev/null || true)
             if [ -n "$PROC_INFO" ]; then
                 echo "$PROC_INFO"
             else
@@ -4476,7 +4476,7 @@ for port in $ports; do
                 ;;
             [Aa])
                 for pid in $PIDS; do
-                    PROC_INFO=$(ps -p "$pid" -o pid,user,cmd --no-headers 2>/dev/null)
+                    PROC_INFO=$(ps -p "$pid" -o pid,user,cmd --no-headers 2>/dev/null || true)
                     read -r -p "是否终止进程 $PROC_INFO ? (Y/N): " yn
                     if [[ "$yn" =~ ^[Yy]$ ]]; then
                         kill "$pid" 2>/dev/null || true
@@ -4547,7 +4547,7 @@ open_ports() {
         4) manage_ssh_port ;;
         5) detect_release_port ;;
         6) open_ufw_ports ;;
-        0) break ;;
+        0) return ;;
         *)
             echo "⚠️ 无效选择"
             pause_return
@@ -5048,8 +5048,8 @@ clean_stopped_and_unused() {
             if [ ${#build_cache_items[@]} -gt 0 ]; then
                 has_build_cache=true
             else
-                cache_count=$(echo "$cache_dry_run" | grep -oP 'Would remove \K[0-9]+' | head -1)
-                cache_size=$(echo "$cache_dry_run" | grep -oP 'reclaimable space: \K[0-9.]+[KMGT]?B' | head -1)
+                cache_count=$(echo "$cache_dry_run" | grep -oP 'Would remove \K[0-9]+' | head -1 || true)
+                cache_size=$(echo "$cache_dry_run" | grep -oP 'reclaimable space: \K[0-9.]+[KMGT]?B' | head -1 || true)
                 if [ -n "$cache_count" ] && [ "$cache_count" -gt 0 ]; then
                     has_build_cache=true
                     if [ -n "$cache_size" ]; then
@@ -5680,7 +5680,7 @@ set_docker_mirror() {
                 echo "  无"
             fi
         else
-            mirrors=$(grep -oP '"registry-mirrors":\s*\[\s*"\K[^"]+' /etc/docker/daemon.json 2>/dev/null)
+            mirrors=$(grep -oP '"registry-mirrors":\s*\[\s*"\K[^"]+' /etc/docker/daemon.json 2>/dev/null || true)
             if [ -n "$mirrors" ]; then
                 echo "$mirrors" | sed 's/^/  - /'
                 mapfile -t existing_mirrors <<< "$mirrors"
