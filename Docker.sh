@@ -85,6 +85,16 @@ NOFILE_LIMIT=524288
 SYSCTL_DOCKER_CONF="/etc/sysctl.d/99-docker.conf"
 
 # -------------------------
+# 默认端口与等待时间
+# -------------------------
+DEFAULT_SSH_PORT=22
+WAIT_PROTECT_CONTAINER=1
+REBOOT_COUNTDOWN_SECONDS=5
+WAIT_DOCKER_SERVICE=2
+WAIT_CONTAINER_REBUILD=1
+WAIT_PROCESS_TERMINATE=1
+
+# -------------------------
 # Docker 日志轮转参数
 # -------------------------
 DOCKER_LOG_MAX_SIZE="5m"
@@ -140,9 +150,17 @@ SYSTEM_PROTECTED_DIRS=(
 
 is_system_protected_dir() {
     local dir="$1"
+    # 去掉末尾斜杠（根目录除外），避免 "/etc/" 漏判
+    [ "$dir" != "/" ] && dir="${dir%/}"
+    [ -z "$dir" ] && return 1
     local p
     for p in "${SYSTEM_PROTECTED_DIRS[@]}"; do
-        [ "$dir" = "$p" ] && return 0
+        # 根目录只精确匹配，否则 "/etc" 的前缀会误伤所有绝对路径
+        if [ "$p" = "/" ]; then
+            [ "$dir" = "/" ] && return 0
+        elif [ "$dir" = "$p" ] || [[ "$dir" == "$p"/* ]]; then
+            return 0
+        fi
     done
     return 1
 }
@@ -206,7 +224,7 @@ get_server_ips() {
 
     local public_ip=""
     if command -v curl &>/dev/null; then
-        public_ip=$(curl -s -m 2 ifconfig.me 2>/dev/null || curl -s -m 2 ip.sb 2>/dev/null)
+        public_ip=$(curl -s -m 2 ifconfig.me 2>/dev/null || curl -s -m 2 ip.sb 2>/dev/null || true)
     fi
 
     local result=()
@@ -303,9 +321,15 @@ ensure_cmds() {
 }
 
 require_docker() {
-    command -v docker >/dev/null 2>&1 && return 0
-    echo "⚠️ Docker 未安装，请先安装。"
-    return 1
+    command -v docker >/dev/null 2>&1 || {
+        echo "⚠️ Docker 未安装，请先安装。"
+        return 1
+    }
+    docker info >/dev/null 2>&1 || {
+        echo "⚠️ Docker 服务未运行，请先启动 Docker。"
+        return 1
+    }
+    return 0
 }
 
 ensure_docker_and_cmds() {
@@ -719,8 +743,12 @@ uninstall_docker_service() {
     if [ "$config_exists_flag" = true ]; then
         remove_service_config "$service"
         if [ -n "$data_dir_to_remove" ] && [ -d "$data_dir_to_remove" ]; then
-            rm -rf "$data_dir_to_remove"
-            echo "✅ 已删除数据目录 $data_dir_to_remove"
+            if is_system_protected_dir "$data_dir_to_remove"; then
+                echo "⚠️ 跳过系统目录 $data_dir_to_remove（安全保护）"
+            else
+                rm -rf "$data_dir_to_remove"
+                echo "✅ 已删除数据目录 $data_dir_to_remove"
+            fi
         fi
     fi
 
@@ -785,9 +813,9 @@ get_docker_sources() {
 
 show_versions() {
     if command -v docker >/dev/null 2>&1; then
-        DOCKER_VER=$(docker --version | awk '{print $3}' | sed 's/,//')
+        DOCKER_VER=$(docker --version 2>/dev/null | awk '{print $3}' | sed 's/,//' || true)
         if docker compose version >/dev/null 2>&1; then
-            COMPOSE_VER=$(docker compose version --short)
+            COMPOSE_VER=$(docker compose version --short 2>/dev/null || true)
         elif command -v docker-compose >/dev/null 2>&1; then
             COMPOSE_VER=$(docker-compose version --short 2>/dev/null)
         else
@@ -854,7 +882,7 @@ select_containers() {
     local mode="${1:-single}"
     local prompt="$2"
     local containers
-    containers=$(docker ps -a --format "{{.Names}}\t{{.Status}}\t{{.Image}}" | sort)
+    containers=$(docker ps -a --format "{{.Names}}\t{{.Status}}\t{{.Image}}" 2>/dev/null | sort || true)
 
     if [ -z "$containers" ]; then
         echo "⚠️ 没有找到任何容器" >&2
@@ -937,7 +965,7 @@ protect_runlike_container() {
         need_protect=true
         echo "🛡️ 正在创建保护容器，防止 runlike 镜像被误删..." >&2
         docker run -d --restart=always --name "$protect_container" "$RUNLIKE_IMAGE" tail -f /dev/null >/dev/null 2>&1 || true
-        sleep 1
+        sleep "$WAIT_PROTECT_CONTAINER"
         if ! docker ps --format "{{.Names}}" | grep -q "^$protect_container$"; then
             docker rm -f "$protect_container" 2>/dev/null
             docker run -d --restart=always --name "$protect_container" "$RUNLIKE_IMAGE" /bin/sh -c "while true; do sleep 1000; done" >/dev/null 2>&1 || true
@@ -984,13 +1012,94 @@ download() {
     curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 "$url" -o "$output"
 }
 
+# 检查目标目录所在分区可用空间是否足够
+# 用法：require_disk_space <目录> <需要 KB> <用途说明>；不足返回 1 并打印提示
+require_disk_space() {
+    local dir="$1"
+    local need_kb="$2"
+    local purpose="$3"
+    local avail_kb
+    avail_kb=$(df -k --output=avail "$dir" 2>/dev/null | tail -n1 | tr -d ' ')
+    if [ -z "$avail_kb" ]; then
+        echo "⚠️ 无法获取 $dir 的磁盘空间信息，跳过检查" >&2
+        return 0
+    fi
+    if [ "$avail_kb" -lt "$need_kb" ]; then
+        echo "⚠️ 磁盘空间不足：$purpose 需要约 $((need_kb / 1024))MB，可用仅 $((avail_kb / 1024))MB" >&2
+        return 1
+    fi
+    return 0
+}
+
 # 内核更新后提示重启（更新流程各发行版分支共用）
 reboot_if_kernel_updated() {
     if [ -f /var/run/reboot-required ]; then
-        echo "⚠️ 检测到内核更新，5 秒后自动重启，按 Ctrl+C 取消..."
-        sleep 5
+        echo "⚠️ 检测到内核更新，${REBOOT_COUNTDOWN_SECONDS} 秒后自动重启，按 Ctrl+C 取消..."
+        sleep "$REBOOT_COUNTDOWN_SECONDS"
         sync
         reboot
+    fi
+}
+
+# 把一条 shell 命令字符串按词法切分成数组（尊重单双引号与反斜杠，不执行命令替换）
+# 用法：shell_split "命令字符串" 数组名
+# 注意：只做词法切分，$()、反引号等不会被执行；双引号内的反斜杠换行按字面保留（runlike 不输出这种形式）
+shell_split() {
+    local input="$1"
+    local -n out_arr="$2"
+    out_arr=()
+    local i=0 len=${#input} c word n
+    local in_single=false in_double=false has_word=false
+    word=""
+    while [ $i -lt $len ]; do
+        c="${input:$i:1}"
+        if [ "$in_single" = true ]; then
+            if [ "$c" = "'" ]; then
+                in_single=false
+            else
+                word+="$c"
+            fi
+        elif [ "$in_double" = true ]; then
+            if [ "$c" = '"' ]; then
+                in_double=false
+            elif [ "$c" = '\' ]; then
+                n="${input:$((i+1)):1}"
+                case "$n" in
+                    '$'|'`'|'"'|'\')
+                        word+="$n"
+                        i=$((i+1))
+                        ;;
+                    *) word+="$c" ;;
+                esac
+            else
+                word+="$c"
+            fi
+        else
+            case "$c" in
+                "'") in_single=true; has_word=true ;;
+                '"') in_double=true; has_word=true ;;
+                '\')
+                    n="${input:$((i+1)):1}"
+                    if [ -n "$n" ]; then
+                        word+="$n"
+                        i=$((i+1))
+                    fi
+                    has_word=true
+                    ;;
+                ' '|$'\t'|$'\n')
+                    if [ "$has_word" = true ]; then
+                        out_arr+=("$word")
+                        word=""
+                        has_word=false
+                    fi
+                    ;;
+                *) word+="$c"; has_word=true ;;
+            esac
+        fi
+        i=$((i+1))
+    done
+    if [ "$has_word" = true ]; then
+        out_arr+=("$word")
     fi
 }
 
@@ -1013,6 +1122,16 @@ apt_install_docker() {
         -o Dpkg::Options::="--force-confdef" \
         -o Dpkg::Options::="--force-confold" \
         docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin >/dev/null 2>&1
+}
+
+# 打印 APT/dpkg 手动修复提示（多处共用）
+# 用法：print_apt_fix_hint [提示语]；默认提示语为 "💡 请手动修复："
+print_apt_fix_hint() {
+    local intro="${1:-💡 请手动修复：}"
+    echo "$intro"
+    echo "   sudo dpkg --configure -a"
+    echo "   sudo apt --fix-broken install"
+    echo "   sudo apt upgrade -y"
 }
 
 # APT 升级全部软件包并清理依赖（正常路径与公钥修复重试路径共用）
@@ -1109,10 +1228,7 @@ docker_apt_operation() {
                     else
                         echo "⚠️ 系统升级失败（不是源的问题）。错误详情："
                         tail -n 20 "$apt_upgrade_log"
-                        echo "💡 请尝试手动修复："
-                        echo "   sudo dpkg --configure -a"
-                        echo "   sudo apt --fix-broken install"
-                        echo "   sudo apt upgrade -y"
+                        print_apt_fix_hint "💡 请尝试手动修复："
                         rm -f "$apt_update_log" "$apt_upgrade_log"
                         return 1
                     fi
@@ -1123,7 +1239,7 @@ docker_apt_operation() {
             fi
         else
             if grep -q "NO_PUBKEY" "$apt_update_log"; then
-                missing_key=$(grep -oP 'NO_PUBKEY\s+\K[0-9A-F]+' "$apt_update_log" | head -1)
+                missing_key=$(grep -oP 'NO_PUBKEY\s+\K[0-9A-F]+' "$apt_update_log" 2>/dev/null | head -1 || true)
                 echo "🔑 缺少公钥 $missing_key，尝试自动导入..."
                 curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor > /etc/apt/keyrings/docker.gpg 2>/dev/null
                 if [ -s /etc/apt/keyrings/docker.gpg ]; then
@@ -1355,27 +1471,15 @@ echo "=============================="
 
         apt update 2>&1 | tee /tmp/apt_update.log
         echo -e "\n📦 正在升级系统所有软件包..."
-        set +e
-        DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
-            -o Dpkg::Options::="--force-confdef" \
-            -o Dpkg::Options::="--force-confold" 2>&1 | tee /tmp/apt_upgrade.log
-        local _apt_upgrade_status=${PIPESTATUS[0]}
-        set -e
-        if [ "$_apt_upgrade_status" -ne 0 ]; then
+        # 复用 apt_upgrade_all（成功时内部已做 autoremove 清理；日志仍为 /tmp/apt_upgrade.log）
+        if ! apt_upgrade_all /tmp/apt_upgrade.log; then
             echo "⚠️ 系统升级失败（不是源的问题），错误详情："
             tail -n 20 /tmp/apt_upgrade.log
-            echo "💡 请手动修复："
-            echo "   sudo dpkg --configure -a"
-            echo "   sudo apt --fix-broken install"
-            echo "   sudo apt upgrade -y"
+            print_apt_fix_hint
         fi
 
         apt install -y ca-certificates curl gnupg lsb-release || true
         mkdir -p /etc/apt/keyrings
-
-        echo -e "\n🧹 自动清理不需要的依赖包..."
-        apt autoremove -y || true
-        dpkg -l 2>/dev/null | awk '/^rc/ {print $2}' | xargs -r apt purge -y >/dev/null 2>&1 || true
 
         if docker_apt_operation "install"; then
             enable_docker_service
@@ -1391,33 +1495,16 @@ echo "=============================="
     # ---------- CentOS / Rocky / RHEL / Fedora ----------
     if [[ "$OS" =~ ^(centos|rocky|rhel|fedora)$ ]]; then
         echo -e "\n📦 正在升级系统所有软件包..."
+        # 复用 docker_yum_operation "update"（成功时内部已做 autoremove 清理；
+        # 升级日志改用其内部的 /tmp/pkg_upgrade.log，失败详情由它自行打印）
+        # 注意：升级失败不中断安装，继续走下面的 Docker 安装流程
+        if ! docker_yum_operation "update"; then
+            echo "⚠️ 系统升级失败，继续安装 Docker（可稍后手动升级）"
+        fi
         if command -v dnf >/dev/null 2>&1; then
-            set +e
-            dnf upgrade -y 2>&1 | tee /tmp/dnf_upgrade.log
-            local _dnf_status=${PIPESTATUS[0]}
-            set -e
-            if [ "$_dnf_status" -ne 0 ]; then
-                echo "⚠️ dnf 升级失败，错误详情："
-                tail -n 20 /tmp/dnf_upgrade.log
-            fi
             dnf -y install dnf-plugins-core || true
         else
-            set +e
-            yum update -y 2>&1 | tee /tmp/yum_upgrade.log
-            local _yum_status=${PIPESTATUS[0]}
-            set -e
-            if [ "$_yum_status" -ne 0 ]; then
-                echo "⚠️ yum 升级失败，错误详情："
-                tail -n 20 /tmp/yum_upgrade.log
-            fi
             yum -y install yum-utils || true
-        fi
-
-        echo -e "\n🧹 自动清理不需要的依赖包..."
-        if command -v dnf >/dev/null 2>&1; then
-            dnf autoremove -y || true
-        else
-            yum autoremove -y || true
         fi
 
         if docker_yum_operation "install"; then
@@ -1508,23 +1595,25 @@ new_compose() {
         echo "📁 使用已有目录: $project_dir"
     fi
 
+    local original_dir="$PWD"
     cd "$project_dir" || return
 
     local compose_file="$project_dir/${COMPOSE_FILE_NAMES[0]}"
 
     echo "📝 正在编辑配置文件: $compose_file"
-    ensure_nano_installed || return
+    ensure_nano_installed || { cd "$original_dir" >/dev/null || true; return; }
 
     nano "$compose_file" || true
 
     if [ ! -f "$compose_file" ] || [ ! -s "$compose_file" ]; then
         echo "⚠️ 配置文件不存在或为空，未保存有效内容"
         if [ "$dir_created_by_us" = true ]; then
-            cd / >/dev/null
+            cd "$original_dir" >/dev/null || true
             rm -rf "$project_dir"
             echo "🗑 已删除新建的目录: $project_dir"
         else
             echo "ℹ️ 目录 '$project_dir' 已保留（未创建有效 compose 文件）"
+            cd "$original_dir" >/dev/null || true
         fi
         return
     fi
@@ -1534,6 +1623,7 @@ new_compose() {
         echo "⚠️ 配置文件语法错误："
         $compose_cmd -f "$compose_file" config 2>&1 | head -10
         echo "💡 请修正上述错误后重新运行本选项"
+        cd "$original_dir" >/dev/null || true
         return
     fi
 
@@ -1543,6 +1633,7 @@ new_compose() {
     else
         echo "⚠️ 启动 Compose 服务失败，请检查配置文件语法"
     fi
+    cd "$original_dir" >/dev/null || true
 }
 
 # -------------------------
@@ -1554,9 +1645,12 @@ backup_containers_core() {
     local zip_filename="$2"
     local temp_dir
     temp_dir=$(mktemp -d)
+    # 异常退出（set -e / Ctrl-C）时兜底清理；正常返回前先解除
+    trap 'rm -rf "$temp_dir"' EXIT
     local success=0
 
     if ! check_runlike; then
+        trap - EXIT
         rm -rf "$temp_dir"
         return 1
     fi
@@ -1603,7 +1697,13 @@ EOF
 
     if [ -s "$volume_paths_file" ]; then
         echo "📦 打包数据卷（绝对路径）..."
-        if ! tar -czpf "${temp_dir}/${data_tar}" -P -C / -T "$volume_paths_file" 2>/dev/null; then
+        local data_size_kb
+        data_size_kb=$(xargs -d '\n' -a "$volume_paths_file" du -sb 2>/dev/null | awk '{s+=$1} END {print int(s/1024)+1}')
+        [ -z "$data_size_kb" ] && data_size_kb=0
+        if ! require_disk_space "$temp_dir" "$data_size_kb" "打包数据卷" || ! require_disk_space "$BACKUP_DIR" "$data_size_kb" "创建备份文件"; then
+            echo "⚠️ 磁盘空间不足，取消备份" >&2
+            success=1
+        elif ! tar -czpf "${temp_dir}/${data_tar}" -P -C / -T "$volume_paths_file" 2>/dev/null; then
             echo "⚠️ 打包数据卷失败" >&2
             success=1
         fi
@@ -1625,6 +1725,7 @@ EOF
         cd - >/dev/null || true
     fi
 
+    trap - EXIT
     rm -rf "$temp_dir"
     return $success
 }
@@ -1635,7 +1736,7 @@ backup_containers_menu() {
     check_backup_deps || return 1
 
     local containers
-    containers=$(docker ps -a --format "{{.Names}}\t{{.Status}}\t{{.Image}}" | sort)
+    containers=$(docker ps -a --format "{{.Names}}\t{{.Status}}\t{{.Image}}" 2>/dev/null | sort || true)
     if [ -z "$containers" ]; then
         echo "⚠️ 没有找到任何容器"
         return 1
@@ -1726,6 +1827,56 @@ backup_containers_menu() {
     fi
 }
 
+# 校验恢复用数据包：拒绝路径穿越与指向系统关键目录的条目
+# 参数：$1=tar.gz 路径；失败返回 1 并打印原因
+# 注意：合法条目是备份时记录的容器数据卷绝对路径（如 /data/xxx、/root/xxx），
+# 系统目录（/etc、/usr、/bin 等）不可能合法地作为数据卷出现，因此直接拒绝
+validate_restore_tar() {
+    local tar_file="$1"
+    local entries
+    entries=$(tar -tzf "$tar_file" 2>/dev/null) || {
+        echo "⚠️ 无法读取数据包内容，备份可能已损坏"
+        return 1
+    }
+    local entry norm
+    while IFS= read -r entry; do
+        [ -z "$entry" ] && continue
+        norm="${entry#./}"
+        norm="${norm#/}"
+        # 拒绝 .. 成分
+        if [[ "$norm" == ".." || "$norm" == ../* || "$norm" == */../* || "$norm" == */.. ]]; then
+            echo "⚠️ 数据包包含非法路径: $entry"
+            return 1
+        fi
+        # 拒绝系统关键目录；/root 下只拦敏感的隐藏目录，/root 本身的数据卷是合法的
+        case "$norm" in
+            etc|etc/*|usr|usr/*|bin|bin/*|sbin|sbin/*|lib|lib/*|lib64|lib64/*|lib32|lib32/*|boot|boot/*|dev|dev/*|proc|proc/*|sys|sys/*|run|run/*)
+                echo "⚠️ 数据包包含系统关键路径: $entry"
+                return 1
+                ;;
+            root/.ssh*|root/.gnupg*|root/.aws*|root/.docker*)
+                echo "⚠️ 数据包包含敏感路径: $entry"
+                return 1
+                ;;
+        esac
+    done <<< "$entries"
+    # 拒绝指向系统目录的绝对符号链接与硬链接（相对链接且不含 .. 的放行）
+    local line target
+    while IFS= read -r line; do
+        target=""
+        case "$line" in
+            l*) target="${line##* -> }" ;;
+            h*) target="${line##* link to }" ;;
+            *) continue ;;
+        esac
+        if [[ "$target" == /* || "$target" == *..* ]]; then
+            echo "⚠️ 数据包包含危险链接: $line"
+            return 1
+        fi
+    done < <(tar -tvzf "$tar_file" 2>/dev/null)
+    return 0
+}
+
 # 恢复备份
 restore_backup() {
     ensure_root_dir
@@ -1769,10 +1920,18 @@ restore_backup() {
     mkdir -p "$restore_root"
     echo "📂 临时解压目录: $restore_root"
     trap 'cd / >/dev/null; rm -rf "$restore_root" 2>/dev/null' EXIT
-    cd "$restore_root" || return
+    cd "$restore_root" || { trap - EXIT; rm -rf "$restore_root"; return; }
 
     echo "📂 解压备份文件..."
-    unzip -q "$backup_path" || { echo "⚠️ 解压失败"; cd - >/dev/null; rm -rf "$restore_root"; return 1; }
+    # zip-slip 检查：拒绝包含 .. 或绝对路径的条目
+    if zipinfo -1 "$backup_path" 2>/dev/null | grep -qE '(^|/)\.\.(/|$)|^/'; then
+        echo "⚠️ 备份文件包含非法路径，已拒绝恢复"
+        cd - >/dev/null
+        rm -rf "$restore_root"
+        trap - EXIT
+        return 1
+    fi
+    unzip -q "$backup_path" || { echo "⚠️ 解压失败"; cd - >/dev/null; rm -rf "$restore_root"; trap - EXIT; return 1; }
 
     local data_tar="$TEMP_DOCKER_DATA_TAR"
     local start_script="$TEMP_DOCKER_RUN_SCRIPT"
@@ -1781,6 +1940,7 @@ restore_backup() {
         echo "⚠️ 备份文件缺少必要组件 (data.tar.gz 或 run.sh)"
         cd - >/dev/null
         rm -rf "$restore_root"
+        trap - EXIT
         return 1
     fi
 
@@ -1795,13 +1955,20 @@ restore_backup() {
         echo "⚠️ 备份脚本中未找到任何容器定义"
         cd - >/dev/null
         rm -rf "$restore_root"
+        trap - EXIT
         return 1
     fi
 
     local existing_containers=()
     local non_existing_containers=()
+    # 一次性取容器名列表，用关联数组做成员判断，避免每个容器都全量 docker ps
+    declare -A existing_map=()
+    local _ename
+    while IFS= read -r _ename; do
+        [ -n "$_ename" ] && existing_map["$_ename"]=1
+    done < <(docker ps -a --format "{{.Names}}" 2>/dev/null || true)
     for cn in "${all_containers[@]}"; do
-        if docker ps -a --format "{{.Names}}" | grep -qx "$cn"; then
+        if [[ -n "${existing_map[$cn]}" ]]; then
             existing_containers+=("$cn")
         else
             non_existing_containers+=("$cn")
@@ -1844,6 +2011,7 @@ restore_backup() {
             echo "已取消"
             cd - >/dev/null
             rm -rf "$restore_root"
+            trap - EXIT
             pause_return
             return
         fi
@@ -1858,6 +2026,7 @@ restore_backup() {
             echo "已取消恢复"
             cd - >/dev/null
             rm -rf "$restore_root"
+            trap - EXIT
             pause_return
             return
         fi
@@ -1876,6 +2045,7 @@ restore_backup() {
                     echo "⚠️ 没有需要恢复的新容器，操作结束。"
                     cd - >/dev/null
                     rm -rf "$restore_root"
+                    trap - EXIT
                     pause_return
                     return
                 fi
@@ -1890,6 +2060,7 @@ restore_backup() {
                     echo "已取消"
                     cd - >/dev/null
                     rm -rf "$restore_root"
+                    trap - EXIT
                     pause_return
                     return
                 fi
@@ -1898,6 +2069,7 @@ restore_backup() {
                 echo "⚠️ 无效选择"
                 cd - >/dev/null
                 rm -rf "$restore_root"
+                trap - EXIT
                 pause_return
                 return
                 ;;
@@ -1905,10 +2077,17 @@ restore_backup() {
     fi
 
     echo "📦 恢复数据卷（解压到原始目录）..."
+    if ! validate_restore_tar "$data_tar"; then
+        cd - >/dev/null
+        rm -rf "$restore_root"
+        trap - EXIT
+        return 1
+    fi
     if ! tar -xzpf "$data_tar" -P -C /; then
         echo "⚠️ 恢复数据卷失败"
         cd - >/dev/null
         rm -rf "$restore_root"
+        trap - EXIT
         return 1
     fi
 
@@ -1950,17 +2129,17 @@ restore_backup() {
         echo "⚠️ 生成的启动脚本为空，没有容器需要启动？"
         cd - >/dev/null
         rm -rf "$restore_root"
+        trap - EXIT
         pause_return
         return
     fi
 
     sed -i '/^[[:space:]]*docker[[:space:]]\+run/{/[[:space:]]\+\(-d\|--detach\)\([=[:space:]]\|$\)/! s/docker[[:space:]]\+run/docker run -d/}' "$final_script"
     sed -i "s/--label='com\.docker\.compose\.[^']*'[[:space:]]*//g" "$final_script"
-    sed -i 's/  */ /g' "$final_script"
     sed -i 's/^ *//;s/ *$//' "$final_script"
 
     echo "🔧 检查并创建所需网络..."
-    sed -n 's/.*--network=\([^ ]*\).*/\1/p' "$final_script" | sort -u | while read -r net; do
+    sed -n -e 's/.*--network=\([^ ]*\).*/\1/p' -e 's/.*--network[[:space:]]\{1,\}\([^ ]*\).*/\1/p' "$final_script" | sort -u | while read -r net; do
         if [ -n "$net" ]; then
             if ! docker network inspect "$net" >/dev/null 2>&1; then
                 echo "🌐 创建网络: $net"
@@ -1976,6 +2155,7 @@ restore_backup() {
 
     cd - >/dev/null
     rm -rf "$restore_root"
+    trap - EXIT
     echo "✅ 恢复操作完成"
     pause_return
 }
@@ -2084,7 +2264,7 @@ update_selected_containers() {
         local old_id
         local new_id
         old_id=$(echo "$inspect_json" | jq -r '.[0].Image // empty')
-        new_id=$(docker inspect -f '{{.Id}}' "$image" 2>/dev/null)
+        new_id=$(docker inspect -f '{{.Id}}' "$image" 2>/dev/null) || { echo "   ⚠️ 无法获取新镜像 ID，跳过"; continue; }
         if [ "$old_id" != "$new_id" ]; then
             echo "   镜像已更新，准备重建容器..."
 
@@ -2096,12 +2276,14 @@ update_selected_containers() {
 
             docker rm -f "$name" >/dev/null 2>&1
             # run_cmd 由 runlike 根据容器自身配置生成，必须经 shell 解析；执行前先校验它确实是一条 docker run 命令
+            # 已知残留风险：前缀校验挡不住命令中的 $(...) 展开；批量循环内不做交互确认，改为执行前打印完整命令以便审计
+            echo "   📝 执行启动命令: $run_cmd"
             if [[ "$run_cmd" =~ ^[[:space:]]*docker[[:space:]]+run[[:space:]] ]] && eval "$run_cmd" >/dev/null 2>&1; then
                 echo "   ✅ 已重建 $name"
 
                 if [ -n "$old_id" ]; then
                     local ref_count
-                    ref_count=$(docker ps -a --filter "ancestor=$old_id" -q | wc -l)
+                    ref_count=$(docker ps -a --filter "ancestor=$old_id" -q 2>/dev/null | wc -l || true)
                     if [ "$ref_count" -eq 0 ]; then
                         if docker rmi "$old_id" >/dev/null 2>&1; then
                             echo "   🗑 已删除旧镜像 $old_id"
@@ -2110,7 +2292,7 @@ update_selected_containers() {
                         fi
                     else
                         local using_names
-                        using_names=$(docker ps -a --filter "ancestor=$old_id" --format "{{.Names}}" | tr '\n' ' ')
+                        using_names=$(docker ps -a --filter "ancestor=$old_id" --format "{{.Names}}" 2>/dev/null | tr '\n' ' ' || true)
                         echo "   ℹ️ 旧镜像 $old_id 被容器: $using_names使用，跳过删除"
                     fi
                 fi
@@ -2143,8 +2325,14 @@ uninstall_selected_containers() {
 
     ensure_cmd jq || { echo "⚠️ jq 未安装，无法解析容器信息"; pause_return; return; }
     echo "🔍 正在分析容器关联资源..."
+    # 一次性取容器名列表，避免循环里每次都全量 docker ps
+    declare -A existing_map=()
+    local _ename
+    while IFS= read -r _ename; do
+        [ -n "$_ename" ] && existing_map["$_ename"]=1
+    done < <(docker ps -a --format "{{.Names}}" 2>/dev/null || true)
     for cn in "${containers[@]}"; do
-        if ! container_exists "$cn"; then
+        if [[ -z "${existing_map[$cn]}" ]]; then
             echo "⚠️ 容器 $cn 不存在，跳过"
             continue
         fi
@@ -2230,6 +2418,20 @@ uninstall_selected_containers() {
         fi
     done
 
+    # 一次性收集待删容器之外的所有容器的挂载源，避免每条绑定都全量 docker ps + inspect
+    declare -A other_binds_map=()
+    declare -A selected_map=()
+    local _scn
+    for _scn in "${containers[@]}"; do selected_map["$_scn"]=1; done
+    local _ocn _osrc
+    while IFS= read -r _ocn; do
+        [ -z "$_ocn" ] && continue
+        [[ -n "${selected_map[$_ocn]}" ]] && continue
+        while IFS= read -r _osrc; do
+            [ -n "$_osrc" ] && other_binds_map["$_osrc"]=1
+        done < <(docker inspect "$_ocn" --format '{{range .Mounts}}{{.Source}}{{"\n"}}{{end}}' 2>/dev/null || true)
+    done < <(docker ps -a --format "{{.Names}}" 2>/dev/null || true)
+
     local delete_binds=()
     for cn in "${containers[@]}"; do
         if [[ -n "${container_binds[$cn]}" ]]; then
@@ -2239,17 +2441,8 @@ uninstall_selected_containers() {
                     echo "⚠️ 跳过系统目录 $b（安全保护）"
                     continue
                 fi
-                local used_by_others=false
-                for other_cn in $(docker ps -a --format "{{.Names}}"); do
-                    if printf '%s\n' "${containers[@]}" | grep -qx "$other_cn"; then
-                        continue
-                    fi
-                    if docker inspect "$other_cn" --format '{{range .Mounts}}{{.Source}}{{"\n"}}{{end}}' 2>/dev/null | grep -q "^$b$"; then
-                        used_by_others=true
-                        break
-                    fi
-                done
-                if [ "$used_by_others" = false ]; then
+                # 精确匹配（关联数组），原 grep "^$b$" 会把 $b 当正则，路径含 . 等字符时会误匹配
+                if [[ -z "${other_binds_map[$b]}" ]]; then
                     delete_binds+=("$b")
                 fi
             done
@@ -2321,8 +2514,13 @@ uninstall_selected_containers() {
     done
 
     local deleted_dirs=()
+    local current_dir parent_dir
     for d in "${delete_binds[@]}"; do
         if [ -d "$d" ]; then
+            if is_system_protected_dir "$d"; then
+                echo "⚠️ 跳过系统目录 $d（安全保护）"
+                continue
+            fi
             rm -rf "$d" 2>/dev/null || true
             current_dir="$d"
             while true; do
@@ -2581,8 +2779,12 @@ uninstall_compose_all() {
         rm -f "$file"
         echo "✅ 已删除 docker-compose.yml"
         cd "$original_dir"
-        rm -rf "$dir"
-        echo "✅ 已删除目录 $dir"
+        if is_system_protected_dir "$dir" || [ "$dir" = "$BACKUP_DIR" ]; then
+            echo "⚠️ 跳过系统目录 $dir（安全保护）"
+        else
+            rm -rf "$dir"
+            echo "✅ 已删除目录 $dir"
+        fi
     done
     echo "✅ 选中的 Compose 项目已完全卸载"
     pause_return
@@ -3047,9 +3249,41 @@ get_caddy_latest_version() {
     echo "$ver"
 }
 
+# 下载并解压 Caddy 到 /usr/local/bin/caddy（install_caddy / update_caddy 共用：下载→解压→备份旧二进制→安装→清理）
+# 参数：$1=下载地址；$2=旧版本备份后缀（如 backup 或 <当前版本>.backup）；成功返回 0，失败返回 1
+# 注意：失败提示统一用 install_caddy 的文案（"❌ Caddy 下载失败"/"❌ Caddy 解压失败"），update_caddy 原先的 "⚠️ 下载失败" 文案随之改变
+download_and_extract_caddy() {
+    local download_url="$1"
+    local backup_suffix="$2"
+    local tmp_dir original_dir
+    tmp_dir=$(mktemp -d)
+    original_dir="$PWD"
+    cd "$tmp_dir" || { rm -rf "$tmp_dir"; return 1; }
+    if ! download "$download_url" caddy.tar.gz; then
+        echo "❌ Caddy 下载失败"
+        cd "$original_dir" >/dev/null || true
+        rm -rf "$tmp_dir"
+        return 1
+    fi
+    if ! tar -xzf caddy.tar.gz caddy || [ ! -f caddy ]; then
+        echo "❌ Caddy 解压失败"
+        cd "$original_dir" >/dev/null || true
+        rm -rf "$tmp_dir"
+        return 1
+    fi
+    chmod +x caddy
+    if [ -f /usr/local/bin/caddy ]; then
+        cp /usr/local/bin/caddy "/usr/local/bin/caddy.${backup_suffix}"
+    fi
+    install -m 755 caddy /usr/local/bin/caddy
+    cd "$original_dir" >/dev/null || true
+    rm -rf "$tmp_dir"
+}
+
 install_caddy() {
 echo "🚀 正在安装 Caddy Web 服务器..."
 
+local ARCH LATEST_VERSION VERSION DOWNLOAD_URL
 ARCH=$(get_caddy_arch) || return 1
 
 LATEST_VERSION=$(get_caddy_latest_version || true)
@@ -3065,53 +3299,8 @@ DOWNLOAD_URL="https://github.com/caddyserver/caddy/releases/download/${LATEST_VE
 
 echo "📥 下载 Caddy ${LATEST_VERSION} for ${ARCH} ..."
 
-TMP_DIR=$(mktemp -d)
-
-if ! cd "$TMP_DIR"; then
-    rm -rf "$TMP_DIR"
-    return 1
-fi
-
-download "$DOWNLOAD_URL" caddy.tar.gz || {
-
-    echo "❌ Caddy 下载失败"
-
-    cd - >/dev/null || true
-
-    rm -rf "$TMP_DIR"
-
-    return 1
-
-}
-
-tar -xzf caddy.tar.gz || {
-
-    echo "❌ Caddy 解压失败"
-
-    cd - >/dev/null || true
-
-    rm -rf "$TMP_DIR"
-
-    return 1
-
-}
-
-chmod +x caddy
-
-if [ -f /usr/local/bin/caddy ]; then
-
-    echo "📦 备份旧 Caddy..."
-
-    cp /usr/local/bin/caddy \
-    /usr/local/bin/caddy.backup
-
-fi
-
-mv caddy /usr/local/bin/caddy
-
-cd - >/dev/null || true
-
-rm -rf "$TMP_DIR"
+[ -f /usr/local/bin/caddy ] && echo "📦 备份旧 Caddy..."
+download_and_extract_caddy "$DOWNLOAD_URL" "backup" || return 1
 
 mkdir -p /etc/caddy /var/lib/caddy /var/log/caddy
 
@@ -3229,7 +3418,7 @@ update_caddy() {
 
     echo "🔄 正在更新 Caddy..."
     local CURRENT_VERSION
-    CURRENT_VERSION=$(caddy version 2>/dev/null | head -n1 | awk '{print $1}')
+    CURRENT_VERSION=$(caddy version 2>/dev/null | head -n1 | awk '{print $1}') || { echo "⚠️ 无法获取当前 Caddy 版本"; return 1; }
     echo "当前版本: $CURRENT_VERSION"
 
     local LATEST_VERSION
@@ -3245,33 +3434,10 @@ update_caddy() {
     local ARCH
     ARCH=$(get_caddy_arch) || return 1
 
-    local TMP_DIR
-    TMP_DIR=$(mktemp -d)
-    if ! cd "$TMP_DIR"; then
-        rm -rf "$TMP_DIR"
-        return 1
-    fi
-
-    echo "📥 下载 Caddy ${LATEST_VERSION}..."
-    if ! download "https://github.com/caddyserver/caddy/releases/download/${LATEST_VERSION}/caddy_${LATEST_VERSION#v}_linux_${ARCH}.tar.gz" caddy.tar.gz; then
-        echo "⚠️ 下载失败"
-        rm -rf "$TMP_DIR"
-        return 1
-    fi
-
-    tar -xzf caddy.tar.gz caddy
-    if [ ! -f caddy ]; then
-        echo "⚠️ 解压失败"
-        rm -rf "$TMP_DIR"
-        return 1
-    fi
-
     local BACKUP_PATH="/usr/local/bin/caddy.${CURRENT_VERSION}.backup"
-    cp /usr/local/bin/caddy "$BACKUP_PATH"
+    echo "📥 下载 Caddy ${LATEST_VERSION}..."
+    download_and_extract_caddy "https://github.com/caddyserver/caddy/releases/download/${LATEST_VERSION}/caddy_${LATEST_VERSION#v}_linux_${ARCH}.tar.gz" "${CURRENT_VERSION}.backup" || return 1
     echo "📦 已备份旧版本到 $BACKUP_PATH"
-
-    install -m 755 caddy /usr/local/bin/caddy
-    rm -rf "$TMP_DIR"
 
     echo "🔄 正在重载 Caddy 配置（热重载）..."
     if systemctl reload caddy 2>/dev/null; then
@@ -3445,7 +3611,7 @@ stop_all_containers() {
     [[ ! "$confirm" =~ ^[Yy]$ ]] && echo "已取消" && pause_return && return
 
     local containers
-    containers=$(docker ps --format "{{.Names}}")
+    containers=$(docker ps --format "{{.Names}}" 2>/dev/null || true)
     if [ -n "$containers" ]; then
         for container_name in $containers; do
             if docker stop "$container_name" >/dev/null 2>&1; then
@@ -3473,7 +3639,7 @@ restart_all_containers() {
     [[ ! "$confirm" =~ ^[Yy]$ ]] && echo "已取消" && pause_return && return
 
     local containers
-    containers=$(docker ps -aq)
+    containers=$(docker ps -aq 2>/dev/null || true)
     if [ -z "$containers" ]; then
         echo "⚠️ 没有找到任何容器"
     else
@@ -3508,6 +3674,7 @@ cleanup_system() {
         return
     fi
 
+    local need_protect
     need_protect=$(protect_runlike_container)
     docker system prune -af || true
     [ "$need_protect" = true ] && remove_protect_container
@@ -3526,7 +3693,7 @@ fix_network() {
     echo "🔧 即将修复 Docker 网络，包括："
     echo "   • 重启 Docker 服务"
     echo "   • 清理未使用的网络"
-    echo "   • 重置防火墙规则"
+    echo "   • 重置 Docker 防火墙规则（先备份原规则，仅清理 Docker 相关条目）"
     echo "   • 重启运行中的容器"
     read -r -p "确认继续？(Y/N): " confirm
     if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
@@ -3537,7 +3704,7 @@ fix_network() {
 
     echo "→ 重启 Docker 服务..."
     systemctl restart docker || true
-    sleep 2
+    sleep "$WAIT_DOCKER_SERVICE"
 
     if ! ip link show docker0 &>/dev/null; then
         echo "→ docker0 网桥缺失，尝试重新创建..."
@@ -3556,13 +3723,30 @@ fix_network() {
         systemctl restart networking || true
     fi
 
-    echo "→ 重置 Docker 防火墙规则..."
+    echo "→ 重置 Docker 防火墙规则（仅清理 Docker 相关条目，用户自己的 NAT 规则不受影响）..."
     if command -v iptables &>/dev/null; then
-        iptables -t nat -F POSTROUTING 2>/dev/null || true
+        local ipt_backup="/tmp/iptables-backup-$(date +%Y%m%d_%H%M%S).rules"
+        if iptables-save > "$ipt_backup" 2>/dev/null; then
+            echo "📦 已备份当前 iptables 规则到: $ipt_backup"
+            # 只删除 POSTROUTING 链中与 Docker 相关的规则，不动整条链
+            local rule rule_args
+            while IFS= read -r rule; do
+                case "$rule" in
+                    *docker*|*DOCKER*)
+                        read -ra rule_args <<< "${rule#-A POSTROUTING }"
+                        iptables -t nat -D POSTROUTING "${rule_args[@]}" 2>/dev/null || true
+                        ;;
+                esac
+            done < <(iptables -t nat -S POSTROUTING 2>/dev/null)
+            # DOCKER 链本身由 Docker 管理，直接清空
+            iptables -t nat -F DOCKER 2>/dev/null || true
+        else
+            echo "⚠️ 规则备份失败，已跳过清空以防误删"
+        fi
     fi
 
     echo "→ 重启容器..."
-    running_containers=$(docker ps --format "{{.Names}}")
+    running_containers=$(docker ps --format "{{.Names}}" 2>/dev/null || true)
     if [ -n "$running_containers" ]; then
         while IFS= read -r name; do
             if docker restart "$name" >/dev/null 2>&1; then
@@ -3600,7 +3784,7 @@ self_heal() {
     if ! systemctl is-active --quiet docker; then
         echo "⚠️ Docker 服务未运行，正在启动..."
         systemctl start docker || true
-        sleep 2
+        sleep "$WAIT_DOCKER_SERVICE"
         if ! systemctl is-active --quiet docker; then
             echo "⚠️ Docker 服务启动失败，请检查日志: journalctl -u docker"
             pause_return
@@ -3609,7 +3793,7 @@ self_heal() {
     fi
 
     echo "→ 检查异常退出的容器..."
-    exited_containers=$(docker ps -a --filter "status=exited" --filter "status=created" --format "{{.Names}}")
+    exited_containers=$(docker ps -a --filter "status=exited" --filter "status=created" --format "{{.Names}}" 2>/dev/null || true)
     if [ -n "$exited_containers" ]; then
         for name in $exited_containers; do
             restart_policy=$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$name" 2>/dev/null || true)
@@ -3640,6 +3824,711 @@ self_heal() {
 }
 
 # ===================== 主菜单选项 15：端口管理 =====================
+show_ufw_ports() {
+if ! command -v ufw >/dev/null 2>&1; then
+    echo "⚠️ 系统未安装 ufw"
+    read -r -p "是否自动安装 ufw？(Y/N): " install_ufw
+    if [[ ! "$install_ufw" =~ ^[Yy]$ ]]; then
+        echo "↩️ 已跳过安装，请手动安装 ufw 后重试"
+        pause_return
+        return
+    fi
+
+    echo "🔧 正在自动安装 ufw..."
+    ensure_cmd ufw || true
+    if ! command -v ufw >/dev/null 2>&1; then
+        echo "⚠️ ufw 安装失败，请手动检查"
+        pause_return
+        return
+    fi
+    echo "✅ ufw 安装完成"
+fi
+
+UFW_STATUS=$(ufw status 2>/dev/null || true)
+if echo "$UFW_STATUS" | grep -qiE 'inactive|不活动'; then
+    echo "⚠️ 防火墙未启用"
+    echo "💡 当前所有端口默认开放"
+    read -r -p "是否启用防火墙? (Y/N): " yn
+    if [[ "$yn" =~ ^[Yy]$ ]]; then
+        # 检测 SSH 实际端口：只放行 22 会把改过 SSH 端口的用户锁在外面
+        local ssh_port
+        ssh_port=$(grep -E '^[[:space:]]*Port[[:space:]]+[0-9]+' /etc/ssh/sshd_config 2>/dev/null | awk '{print $2}' | head -n1 || true)
+        if [ -z "$ssh_port" ] && command -v ss &>/dev/null; then
+            ssh_port=$(ss -tlnp 2>/dev/null | grep -i sshd | head -n1 | grep -oE ':[0-9]+ ' | tr -d ': ' | head -n1 || true)
+        fi
+        [ -z "$ssh_port" ] && ssh_port=$DEFAULT_SSH_PORT
+        if ufw allow "$ssh_port"/tcp >/dev/null 2>&1; then
+            echo "✅ 已放行 SSH 端口 $ssh_port/tcp"
+        else
+            echo "⚠️ 放行 SSH 端口 $ssh_port/tcp 失败，请手动执行: ufw allow $ssh_port/tcp"
+        fi
+        ufw --force enable >/dev/null 2>&1 || true
+        if ! ufw status 2>/dev/null | grep -qE "${ssh_port}/tcp.*ALLOW"; then
+            echo "⚠️ 自动放行 SSH 失败，请手动执行: ufw allow $ssh_port/tcp"
+        else
+            echo "💡 请另开一个终端确认 SSH 还能正常登录，再关闭当前会话"
+        fi
+    else
+        echo "已取消"
+    fi
+    pause_return
+    return
+fi
+
+echo "✅ 防火墙状态：已启用"
+echo "📌 当前已放行端口规则:"
+RULES=$(ufw status 2>/dev/null | sed -e '/^Status:/d' -e '/^状态：/d' -e '/^$/d' \
+    -e 's#ALLOW IN#允许进入#g' \
+    -e 's#ALLOW OUT#允许流出#g' \
+    -e 's#DENY IN#拒绝进入#g' \
+    -e 's#DENY OUT#拒绝流出#g' \
+    -e 's#LIMIT IN#限制进入#g' \
+    -e 's#ALLOW#允许进入#g' \
+    -e 's#Anywhere (v6)#任意位置 (v6)#g' \
+    -e 's#Anywhere#任意位置#g') || true
+
+if [ -z "$RULES" ]; then
+    echo "⚠️ 当前无任何放行规则"
+else
+    echo "$RULES"
+fi
+
+read -r -p "🔹 是否关闭防火墙并清空规则? (Y/N): " close_fw
+if [[ "$close_fw" =~ ^[Yy]$ ]]; then
+    echo "⚠️ 正在清空所有规则并关闭防火墙..."
+    ufw --force reset >/dev/null 2>&1
+    systemctl stop ufw >/dev/null 2>&1 || true
+    systemctl disable ufw >/dev/null 2>&1 || true
+    echo "⚠️ 防火墙已关闭，所有端口默认开放"
+fi
+pause_return
+}
+
+show_container_ports() {
+echo "🐳 Docker 容器端口:"
+if require_docker; then
+    echo "--------------------------------------------------------------------------------------------------------------------------------"
+    printf "%-20s %-20s %s\n" "容器名称" "状态" "PORTS"
+    echo "--------------------------------------------------------------------------------------------------------------------------------"
+    docker ps --format "{{.Names}}\t{{.Status}}\t{{.Ports}}" 2>/dev/null | while IFS=$'\t' read -r name status ports; do
+        status_cn=$(format_container_status "$status")
+        printf "%-20s %-20s %s\n" "$name" "$status_cn" "$ports"
+    done
+    echo "--------------------------------------------------------------------------------------------------------------------------------"
+fi
+pause_return
+}
+
+change_container_port() {
+if ! require_docker; then
+    pause_return
+    return
+fi
+if ! check_runlike; then
+    echo "⚠️ runlike 镜像不可用，无法重建容器"
+    pause_return
+    return
+fi
+
+local container raw_mappings mappings new_mappings
+local i sel token idx new_hport in_use owner cont changed confirm
+local image_name run_cmd new_p_args first m new_cmd exec_confirm
+local cport hip hport cport2 hip2 hport2 dup m2
+local bind_ip container_port proto display_ip
+local backup_name safe_name net
+
+container=$(select_containers single "📦 请选择要修改端口映射的容器：") || { pause_return; return; }
+if [ -z "$container" ]; then
+    echo "⚠️ 未选择容器"
+    pause_return
+    return
+fi
+
+raw_mappings=()
+while IFS= read -r line; do
+    [ -n "$line" ] && raw_mappings+=("$line")
+done < <(docker inspect "$container" --format '{{range $cp, $hps := .NetworkSettings.Ports}}{{if $hps}}{{range $hps}}{{$cp}}|{{.HostIp}}|{{.HostPort}}{{"\n"}}{{end}}{{end}}{{end}}' 2>/dev/null)
+
+mappings=()
+for m in "${raw_mappings[@]}"; do
+    IFS='|' read -r cport hip hport <<< "$m"
+    if [ "$hip" = "::" ]; then
+        dup=false
+        for m2 in "${raw_mappings[@]}"; do
+            IFS='|' read -r cport2 hip2 hport2 <<< "$m2"
+            if [ "$cport" = "$cport2" ] && [ "$hport" = "$hport2" ] && [ "$hip2" != "::" ]; then
+                dup=true
+                break
+            fi
+        done
+        [ "$dup" = true ] && continue
+    fi
+    mappings+=("$m")
+done
+
+if [ ${#mappings[@]} -eq 0 ]; then
+    echo "⚠️ 容器 $container 没有端口映射，无法修改"
+    echo "💡 提示：如果容器使用 host 网络模式，请直接修改容器内服务端口"
+    pause_return
+    return
+fi
+
+echo "📋 容器 $container 当前端口映射："
+echo "---------------------------------------------------"
+i=1
+for m in "${mappings[@]}"; do
+    IFS='|' read -r cport hip hport <<< "$m"
+    display_ip="${hip:-0.0.0.0}"
+    [ "$display_ip" = "0.0.0.0" ] && display_ip="*"
+    [ "$display_ip" = "::" ] && display_ip="[::]"
+    echo "$i) 主机 ${display_ip}:${hport} → 容器 ${cport}"
+    ((i++))
+done
+echo "---------------------------------------------------"
+echo "📦 支持单选或多选（用空格分隔，如: 1 或 1 3 5）"
+echo "0) 取消"
+read -r -p "请输入要修改的映射序号: " sel
+
+if [ -z "$sel" ] || [ "$sel" = "0" ]; then
+    echo "已取消"
+    pause_return
+    return
+fi
+
+new_mappings=("${mappings[@]}")
+changed=false
+
+for token in $sel; do
+    if ! [[ "$token" =~ ^[0-9]+$ ]] || [ "$token" -lt 1 ] || [ "$token" -gt ${#mappings[@]} ]; then
+        continue
+    fi
+    idx=$((token - 1))
+    IFS='|' read -r cport hip hport <<< "${mappings[$idx]}"
+
+    echo "---------------------------------------------------"
+    echo "📋 当前映射: 主机 ${hip:-0.0.0.0}:${hport} → 容器 ${cport}"
+    read -r -p "请输入新的主机端口（回车保持不变）: " new_hport
+
+    if [ -z "$new_hport" ] || [ "$new_hport" = "$hport" ]; then
+        continue
+    fi
+
+    if ! [[ "$new_hport" =~ ^[0-9]+$ ]] || [ "$new_hport" -lt 1 ] || [ "$new_hport" -gt 65535 ]; then
+        echo "⚠️ 无效端口，跳过"
+        continue
+    fi
+
+    in_use=false
+    if command -v lsof >/dev/null 2>&1; then
+        if lsof -nP -iTCP:"$new_hport" -sTCP:LISTEN -t >/dev/null 2>&1 || \
+           lsof -nP -iUDP:"$new_hport" -t >/dev/null 2>&1; then
+            in_use=true
+        fi
+    elif command -v ss >/dev/null 2>&1; then
+        if ss -tlnH 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${new_hport}\$" || \
+           ss -ulnH 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${new_hport}\$"; then
+            in_use=true
+        fi
+    elif command -v netstat >/dev/null 2>&1; then
+        if netstat -tuln 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${new_hport}\$"; then
+            in_use=true
+        fi
+    fi
+
+    if [ "$in_use" = true ]; then
+        owner=$(docker ps --format "{{.Names}}\t{{.Ports}}" 2>/dev/null | grep -E ":${new_hport}->" | awk '{print $1}' | head -n1 || true)
+        if [ "$owner" = "$container" ]; then
+            echo "ℹ️ 端口 $new_hport 已被当前容器本身占用，跳过检查"
+        else
+            echo "⚠️ 端口 $new_hport 已被占用${owner:+（容器: $owner）}"
+            read -r -p "是否仍要继续？(Y/N): " cont
+            [[ ! "$cont" =~ ^[Yy]$ ]] && continue
+        fi
+    fi
+
+    new_mappings[$idx]="${cport}|${hip}|${new_hport}"
+    changed=true
+done
+
+if [ "$changed" = false ]; then
+    echo "ℹ️ 未做任何修改"
+    pause_return
+    return
+fi
+
+echo ""
+echo "💡 修改后的端口映射："
+for m in "${new_mappings[@]}"; do
+    IFS='|' read -r cport hip hport <<< "$m"
+    display_ip="${hip:-0.0.0.0}"
+    [ "$display_ip" = "0.0.0.0" ] && display_ip="*"
+    [ "$display_ip" = "::" ] && display_ip="[::]"
+    echo "   主机 ${display_ip}:${hport} → 容器 ${cport}"
+done
+echo "---------------------------------------------------"
+echo "⚠️ Docker 不支持热修改端口，需重建容器才能生效"
+read -r -p "确认重建容器以应用新端口？(Y/N): " confirm
+if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+    echo "已取消"
+    pause_return
+    return
+fi
+
+image_name=$(docker inspect "$container" --format '{{.Config.Image}}' 2>/dev/null || true)
+if [ -z "$image_name" ]; then
+    echo "⚠️ 无法获取容器镜像名称"
+    pause_return
+    return
+fi
+
+echo "🔍 正在生成容器启动命令..."
+if ! run_cmd=$(docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$RUNLIKE_IMAGE" "$container" 2>/dev/null); then
+    echo "⚠️ 无法获取容器启动命令（runlike 执行失败）"
+    pause_return
+    return
+fi
+if [ -z "$run_cmd" ]; then
+    echo "⚠️ 获取的启动命令为空"
+    pause_return
+    return
+fi
+
+new_p_args=""
+first=true
+for m in "${new_mappings[@]}"; do
+    IFS='|' read -r cport hip hport <<< "$m"
+    container_port="${cport%/*}"
+    proto="tcp"
+    [[ "$cport" == *"/"* ]] && proto="${cport##*/}"
+
+    if [ "$first" = true ]; then
+        first=false
+    else
+        new_p_args+=" "
+    fi
+
+    bind_ip=""
+    if [ -n "$hip" ] && [ "$hip" != "0.0.0.0" ] && [ "$hip" != "::" ] && [ "$hip" != "0.0.0.0/0" ]; then
+        bind_ip="${hip}:"
+    fi
+
+    if [ "$proto" = "udp" ]; then
+        new_p_args+="-p ${bind_ip}${hport}:${container_port}/udp"
+    else
+        new_p_args+="-p ${bind_ip}${hport}:${container_port}"
+    fi
+done
+
+# 用词法解析替代 awk 文本切分：awk 按空白分字段会拆散引号内的空格
+local cmd_args=()
+shell_split "$run_cmd" cmd_args
+local img_idx=-1
+local arg_idx
+for arg_idx in "${!cmd_args[@]}"; do
+    if [ "${cmd_args[$arg_idx]}" = "$image_name" ]; then
+        img_idx=$arg_idx
+        break
+    fi
+done
+if [ "$img_idx" -eq -1 ]; then
+    echo "⚠️ 未在启动命令中找到镜像名，操作中止"
+    pause_return
+    return
+fi
+local new_args=()
+for ((arg_idx=0; arg_idx<img_idx; arg_idx++)); do
+    case "${cmd_args[$arg_idx]}" in
+        -p|--publish)
+            arg_idx=$((arg_idx+1))
+            continue
+            ;;
+        --publish=*)
+            continue
+            ;;
+        *)
+            new_args+=("${cmd_args[$arg_idx]}")
+            ;;
+    esac
+done
+# 插入新的端口映射（new_p_args 只含 -p 与端口数字/冒号/协议，无引号内容，可按空白切分）
+local p_arg
+for p_arg in $new_p_args; do
+    new_args+=("$p_arg")
+done
+for ((arg_idx=img_idx; arg_idx<${#cmd_args[@]}; arg_idx++)); do
+    new_args+=("${cmd_args[$arg_idx]}")
+done
+# 用 %q 重新转义，拼回可供 eval 执行的命令字符串
+new_cmd=$(printf '%q ' "${new_args[@]}")
+new_cmd="${new_cmd% }"
+
+if ! echo "$new_cmd" | grep -qE '(^|[[:space:]])-d([[:space:]]|$)|--detach'; then
+    new_cmd=$(echo "$new_cmd" | sed 's/docker run/docker run -d/')
+fi
+
+echo ""
+echo "📝 即将执行的启动命令："
+echo "---------------------------------------------------"
+echo "$new_cmd"
+echo "---------------------------------------------------"
+read -r -p "确认执行？(Y/N): " exec_confirm
+if [[ ! "$exec_confirm" =~ ^[Yy]$ ]]; then
+    echo "已取消"
+    pause_return
+    return
+fi
+
+echo "🔧 检查并创建所需网络..."
+sed -n -e 's/.*--network=\([^ ]*\).*/\1/p' -e 's/.*--network[[:space:]]\{1,\}\([^ ]*\).*/\1/p' <<< "$new_cmd" | sort -u | while read -r net; do
+    if [ -n "$net" ]; then
+        if ! docker network inspect "$net" >/dev/null 2>&1; then
+            echo "🌐 创建网络: $net"
+            docker network create "$net" >/dev/null 2>&1 || echo "⚠️ $net 创建失败，请手动检查"
+        else
+            echo "✅ 网络 $net 已存在"
+        fi
+    fi
+done
+
+backup_name="${container}-portbak-$(date +%s)"
+echo "🛡️ 正在备份旧容器（重命名为 $backup_name）..."
+if ! docker rename "$container" "$backup_name" >/dev/null 2>&1; then
+    echo "⚠️ 旧容器重命名失败，操作中止（未做任何修改）"
+    pause_return
+    return
+fi
+docker stop "$backup_name" >/dev/null 2>&1 || true
+
+echo "🚀 使用新端口启动容器..."
+# new_cmd 由 runlike 输出经数组解析改写端口后得到，必须经 shell 解析；执行前先校验它确实是一条 docker run 命令
+# 已知残留风险：前缀校验挡不住命令中的 $(...) 展开；此处执行前已向用户展示完整命令并经确认
+if [[ "$new_cmd" =~ ^[[:space:]]*docker[[:space:]]+run[[:space:]] ]] && eval "$new_cmd" && docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null | grep -q '^true$'; then
+    sleep "$WAIT_CONTAINER_REBUILD"
+    echo "✅ 容器已重建，端口映射修改完成"
+    echo ""
+    safe_name="${container//./\\.}"
+    docker ps --filter "name=^${safe_name}$" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
+    echo ""
+    echo "🗑 自动删除备份容器: $backup_name"
+    docker rm -f "$backup_name" >/dev/null 2>&1 && echo "✅ 备份容器已删除"
+else
+    echo "⚠️ 容器启动失败，正在自动回滚..."
+    docker rm -f "$container" >/dev/null 2>&1 || true
+    if docker rename "$backup_name" "$container" >/dev/null 2>&1 && docker start "$container" >/dev/null 2>&1; then
+        echo "✅ 已自动回滚到旧容器 $container"
+    else
+        echo "⚠️ 回滚失败，备份容器名为 $backup_name，请手动处理"
+        echo "💡 可手动执行：docker rename $backup_name $container && docker start $container"
+    fi
+    echo "💡 失败的命令（可手动调试）："
+    echo "$new_cmd"
+fi
+pause_return
+}
+
+manage_ssh_port() {
+if [ "$EUID" -ne 0 ]; then
+    echo "错误：请以 root 权限运行"
+    pause_return
+    return
+fi
+
+local SSH_CONFIG="/etc/ssh/sshd_config"
+local BACKUP_SUFFIX=".bak.$(date +%Y%m%d_%H%M%S)"
+local BACKUP_FILE="${SSH_CONFIG}${BACKUP_SUFFIX}"
+
+if [ ! -f "$SSH_CONFIG" ]; then
+    echo "⚠️ 未找到 SSH 配置文件: $SSH_CONFIG"
+    pause_return
+    return
+fi
+
+local current_port
+local is_default_port=false
+current_port=$(grep -E '^[[:space:]]*Port[[:space:]]+[0-9]+' "$SSH_CONFIG" | awk '{print $2}' | head -n1 || true)
+if [ -z "$current_port" ]; then
+    current_port="$DEFAULT_SSH_PORT"
+    is_default_port=true
+fi
+
+echo "📌 当前 SSH 端口: $current_port$([ "$is_default_port" = true ] && echo " (默认)")"
+read -r -p "请输入新的 SSH 端口 (1~65535 回车取消): " new_port
+if [ -z "$new_port" ]; then
+    echo "已取消"
+    pause_return
+    return
+fi
+
+if ! [[ "$new_port" =~ ^[0-9]+$ ]] || [ "$new_port" -lt 1 ] || [ "$new_port" -gt 65535 ]; then
+    echo "⚠️ 端口必须为数字且在 1~65535 之间"
+    pause_return
+    return
+fi
+
+if [ "$new_port" -eq "$current_port" ]; then
+    echo "ℹ️ 新端口与当前端口相同，无需修改"
+    pause_return
+    return
+fi
+
+if command -v ss &>/dev/null; then
+    if ss -tln | grep -q ":${new_port} " || ss -uln | grep -q ":${new_port} "; then
+        echo "⚠️ 端口 $new_port 已被占用，请选择其他端口"
+        pause_return
+        return
+    fi
+elif command -v netstat &>/dev/null; then
+    if netstat -tuln | grep -q ":${new_port} "; then
+        echo "⚠️ 端口 $new_port 已被占用，请选择其他端口"
+        pause_return
+        return
+    fi
+else
+    echo "⚠️ 无法检测端口占用（缺少 ss/netstat），请手动确认"
+fi
+
+cp "$SSH_CONFIG" "$BACKUP_FILE"
+echo "✅ 已备份配置文件到: $BACKUP_FILE"
+
+if grep -qE '^[[:space:]]*Port[[:space:]]+[0-9]+' "$SSH_CONFIG"; then
+    sed -i "s/^[[:space:]]*Port[[:space:]]\+[0-9]\+/Port $new_port/" "$SSH_CONFIG"
+else
+    echo "Port $new_port" >> "$SSH_CONFIG"
+fi
+
+local fw_updated=false
+if command -v ufw &>/dev/null && ufw status | grep -qiE 'active|启用'; then
+    echo "🔓 检测到 ufw 防火墙，正在放行新端口 $new_port ..."
+    if ufw allow "$new_port"/tcp >/dev/null 2>&1; then
+        echo "✅ ufw 已放行端口 $new_port/tcp"
+        fw_updated=true
+        if [ "$is_default_port" = false ]; then
+            echo "💡 旧端口 $current_port 仍在防火墙规则中，您可手动移除: ufw delete allow $current_port/tcp"
+        fi
+    else
+        echo "⚠️ ufw 放行失败，请手动处理"
+    fi
+elif command -v firewall-cmd &>/dev/null && systemctl is-active --quiet firewalld; then
+    echo "🔓 检测到 firewalld，正在放行新端口 $new_port ..."
+    if firewall-cmd --permanent --add-port="$new_port"/tcp >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1; then
+        echo "✅ firewalld 已放行端口 $new_port/tcp"
+        fw_updated=true
+        if [ "$is_default_port" = false ]; then
+            echo "💡 旧端口 $current_port 仍在规则中，可手动移除: firewall-cmd --permanent --remove-port=$current_port/tcp && firewall-cmd --reload"
+        fi
+    else
+        echo "⚠️ firewalld 放行失败，请手动处理"
+    fi
+else
+    echo -e "\033[1;33m⚠️ 未检测到 ufw/firewalld，请手动放行端口 $new_port（如需要）\033[0m"
+fi
+
+printf "🔄 正在重启 SSH 服务..."
+local restart_cmd=""
+if systemctl list-units --type=service --all | grep -q 'sshd\.service'; then
+    restart_cmd="systemctl restart sshd"
+elif systemctl list-units --type=service --all | grep -q 'ssh\.service'; then
+    restart_cmd="systemctl restart ssh"
+elif [ -f /etc/init.d/ssh ]; then
+    restart_cmd="/etc/init.d/ssh restart"
+else
+    echo " ⚠️ 无法自动重启，请手动重启"
+fi
+
+if [ -n "$restart_cmd" ]; then
+    if $restart_cmd >/dev/null 2>&1; then
+        echo " ✅"
+    else
+        echo " ❌"
+        echo "⚠️ SSH 服务重启失败，正在回滚配置..."
+        cp "$BACKUP_FILE" "$SSH_CONFIG"
+        if [ "$fw_updated" = true ] && command -v ufw &>/dev/null; then
+            ufw delete allow "$new_port"/tcp >/dev/null 2>&1
+        elif [ "$fw_updated" = true ] && command -v firewall-cmd &>/dev/null; then
+            firewall-cmd --permanent --remove-port="$new_port"/tcp >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1
+        fi
+        $restart_cmd >/dev/null 2>&1
+        echo "❌ 回滚完成，已恢复原配置"
+        pause_return
+        return
+    fi
+fi
+
+echo -e "\033[1;32m✅ SSH 端口已修改为: $new_port\033[0m"
+echo -e "\033[1;33m🔔 重要：请保持当前 SSH 连接不要关闭，另开一个终端测试新端口连接，确认可用后再退出。\033[0m"
+echo "   若连接失败，请使用备份文件 $BACKUP_FILE 手动恢复。"
+echo
+read -r -p "新端口测试成功？是否删除本次备份？(Y/N): " del_bak
+if [[ "$del_bak" =~ ^[Yy]$ ]]; then
+    rm -f "$BACKUP_FILE"
+    echo -e "\033[1;32m✅ 已删除备份文件\033[0m"
+else
+    echo -e "\033[1;36mℹ️ 备份已保留，如需手动删除请执行: rm -f $BACKUP_FILE\033[0m"
+fi
+pause_return
+}
+
+detect_release_port() {
+set +e
+
+if ! ensure_cmd lsof; then
+    echo "⚠️ lsof 安装失败，无法检测端口"
+    pause_return
+    set -e
+    return
+fi
+
+echo "🔍 检测/释放端口"
+read -r -p "输入要检测的端口(多个空格分隔, 0 取消, A 释放所有): " ports
+if [ -z "$ports" ] || [ "$ports" = "0" ]; then
+    echo "已取消"
+    pause_return
+    set -e
+    return
+fi
+
+if [[ "$ports" =~ ^[aA]$ ]]; then
+    echo "⚠️ 警告：一键释放会结束所有占用端口的容器和系统进程"
+    read -r -p "确认执行? (Y/N): " yn
+    if [[ ! "$yn" =~ ^[Yy]$ ]]; then
+        echo "↩️ 已取消操作"
+        pause_return
+        set -e
+        return
+    fi
+
+    if command -v docker >/dev/null 2>&1; then
+        docker ps --format "{{.Names}}\t{{.Ports}}" 2>/dev/null | while IFS=$'\t' read -r name ports; do
+            [[ -z "$ports" ]] && continue
+            echo "🐳 停止容器 $name 释放端口..."
+            docker stop "$name" >/dev/null 2>&1 && echo "✅ 容器 $name 已停止（端口释放）"
+        done
+    fi
+
+    for pid in $(lsof -t -iTCP -sTCP:LISTEN 2>/dev/null); do
+        [ -z "$pid" ] && continue
+        PROC_NAME=$(ps -p $pid -o comm= 2>/dev/null)
+        PORTS=$(lsof -Pan -p $pid -iTCP -sTCP:LISTEN 2>/dev/null | awk -F'[:()]' '{print $2}' | xargs)
+        echo "🖥️ 进程: $PROC_NAME | PID: $pid | 端口: $PORTS | 状态: 监听中"
+        kill -9 $pid >/dev/null 2>&1 && echo "✅ 已结束 $PROC_NAME (PID=$pid)" || echo "⚠️ 结束失败 PID=$pid"
+    done
+
+    echo "🔥 已一键释放所有占用端口"
+    pause_return
+    set -e
+    return
+fi
+
+for port in $ports; do
+    echo "📌 端口: $port"
+
+    if command -v docker >/dev/null 2>&1; then
+        DOCKER=$(docker ps --format "{{.Names}}\t{{.Ports}}" 2>/dev/null | grep -F ":$port->")
+        if [ -n "$DOCKER" ]; then
+            CONTAINER=$(echo "$DOCKER" | awk '{print $1}')
+            read -r -p "🐳 Docker 占用, 是否停止容器 $CONTAINER ? (Y/N): " yn
+            if [[ "$yn" =~ ^[Yy]$ ]]; then
+                if docker stop "$CONTAINER" >/dev/null 2>&1; then
+                    echo "✅ 已停止容器 $CONTAINER（端口释放）"
+                else
+                    echo "⚠️ 停止容器 $CONTAINER 失败"
+                fi
+            else
+                echo "↩️ 已取消释放（容器 $CONTAINER 继续运行）"
+            fi
+            continue
+        fi
+    fi
+
+    PIDS=$(lsof -t -i ":$port" -sTCP:LISTEN 2>/dev/null | tr '\n' ' ')
+    if [ -n "$PIDS" ]; then
+        echo "📋 以下进程占用端口 $port："
+        echo "------------------------------------------------------------"
+        printf "%-10s %-12s %s\n" "PID" "用户" "命令"
+        for pid in $PIDS; do
+            PROC_INFO=$(ps -p "$pid" -o pid,user,cmd --no-headers 2>/dev/null)
+            if [ -n "$PROC_INFO" ]; then
+                echo "$PROC_INFO"
+            else
+                printf "%-10s %-12s %s\n" "$pid" "未知" "（进程信息获取失败）"
+            fi
+        done
+        echo "------------------------------------------------------------"
+        echo "请选择操作："
+        echo "  Y) 释放所有进程"
+        echo "  A) 逐个确认释放"
+        echo "  N) 取消"
+        read -r -p "请选择 [Y/A/N]: " choice
+        case "$choice" in
+            [Yy])
+                for pid in $PIDS; do
+                    echo "终止进程 PID=$pid ..."
+                    kill "$pid" 2>/dev/null || true
+                    sleep "$WAIT_PROCESS_TERMINATE"
+                    if ! kill -0 "$pid" 2>/dev/null; then
+                        echo "✅ 已终止 PID=$pid"
+                    else
+                        kill -9 "$pid" 2>/dev/null || true
+                        echo "🔥 已强制终止 PID=$pid"
+                    fi
+                done
+                echo "✅ 端口 $port 已释放"
+                ;;
+            [Aa])
+                for pid in $PIDS; do
+                    PROC_INFO=$(ps -p "$pid" -o pid,user,cmd --no-headers 2>/dev/null)
+                    read -r -p "是否终止进程 $PROC_INFO ? (Y/N): " yn
+                    if [[ "$yn" =~ ^[Yy]$ ]]; then
+                        kill "$pid" 2>/dev/null || true
+                        sleep "$WAIT_PROCESS_TERMINATE"
+                        if ! kill -0 "$pid" 2>/dev/null; then
+                            echo "✅ 已终止 PID=$pid"
+                        else
+                            kill -9 "$pid" 2>/dev/null || true
+                            echo "🔥 已强制终止 PID=$pid"
+                        fi
+                    else
+                        echo "↩️ 已跳过 PID=$pid"
+                    fi
+                done
+                echo "✅ 操作完成"
+                ;;
+            *)
+                echo "↩️ 已取消释放"
+                ;;
+        esac
+    else
+        echo "✅ 端口 $port 未被占用"
+    fi
+done
+
+pause_return
+set -e
+}
+
+open_ufw_ports() {
+echo "🔓 开放端口"
+if ! command -v ufw >/dev/null 2>&1; then
+    echo "⚠️ 系统未安装 ufw"
+    pause_return
+    return
+fi
+
+read -r -p "输入要开放的端口(多个空格分隔,0 取消): " ports
+if [ -z "$ports" ] || [ "$ports" = "0" ]; then
+    echo "已取消"
+else
+    for port in $ports; do
+        if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -le 0 ] || [ "$port" -gt 65535 ]; then
+            echo "⚠️ 非法端口: $port"
+            continue
+        fi
+        ufw allow "$port" >/dev/null 2>&1 && echo "✅ 端口 $port 已开放" || echo "⚠️ 端口 $port 开放失败"
+    done
+fi
+pause_return
+}
+
 open_ports() {
     echo "🐳 端口管理工具"
     echo "1) 查看防火墙已开放端口 (ufw)"
@@ -3652,704 +4541,19 @@ open_ports() {
     read -r -p "请选择: " action
 
     case $action in
-1)
-    if ! command -v ufw >/dev/null 2>&1; then
-        echo "⚠️ 系统未安装 ufw"
-        read -r -p "是否自动安装 ufw？(Y/N): " install_ufw
-        if [[ ! "$install_ufw" =~ ^[Yy]$ ]]; then
-            echo "↩️ 已跳过安装，请手动安装 ufw 后重试"
-            pause_return
-            return
-        fi
-
-        echo "🔧 正在自动安装 ufw..."
-        ensure_cmd ufw || true
-        if ! command -v ufw >/dev/null 2>&1; then
-            echo "⚠️ ufw 安装失败，请手动检查"
-            pause_return
-            return
-        fi
-        echo "✅ ufw 安装完成"
-    fi
-
-    UFW_STATUS=$(ufw status 2>/dev/null || true)
-    if echo "$UFW_STATUS" | grep -qiE 'inactive|不活动'; then
-        echo "⚠️ 防火墙未启用"
-        echo "💡 当前所有端口默认开放"
-        read -r -p "是否启用防火墙? (Y/N): " yn
-        if [[ "$yn" =~ ^[Yy]$ ]]; then
-            if ufw allow OpenSSH >/dev/null 2>&1; then
-                echo "✅ 已放行 SSH（通过 OpenSSH 应用）"
-            else
-                ufw allow 22/tcp >/dev/null 2>&1
-                echo "✅ 已放行 SSH（端口 22/tcp）"
-            fi
-            ufw --force enable >/dev/null 2>&1 || true
-            if ! ufw status | grep -qE '22/tcp.*ALLOW|OpenSSH.*ALLOW'; then
-                echo "⚠️ 自动放行 SSH 失败，请手动执行: ufw allow 22/tcp"
-            fi
-        else
-            echo "已取消"
-        fi
-        pause_return
-        return
-    fi
-
-    echo "✅ 防火墙状态：已启用"
-    echo "📌 当前已放行端口规则:"
-    RULES=$(ufw status 2>/dev/null | sed -e '/^Status:/d' -e '/^状态：/d' -e '/^$/d' \
-        -e 's#ALLOW IN#允许进入#g' \
-        -e 's#ALLOW OUT#允许流出#g' \
-        -e 's#DENY IN#拒绝进入#g' \
-        -e 's#DENY OUT#拒绝流出#g' \
-        -e 's#LIMIT IN#限制进入#g' \
-        -e 's#ALLOW#允许进入#g' \
-        -e 's#Anywhere (v6)#任意位置 (v6)#g' \
-        -e 's#Anywhere#任意位置#g') || true
-
-    if [ -z "$RULES" ]; then
-        echo "⚠️ 当前无任何放行规则"
-    else
-        echo "$RULES"
-    fi
-
-    read -r -p "🔹 是否关闭防火墙并清空规则? (Y/N): " close_fw
-    if [[ "$close_fw" =~ ^[Yy]$ ]]; then
-        echo "⚠️ 正在清空所有规则并关闭防火墙..."
-        ufw --force reset >/dev/null 2>&1
-        systemctl stop ufw >/dev/null 2>&1 || true
-        systemctl disable ufw >/dev/null 2>&1 || true
-        echo "⚠️ 防火墙已关闭，所有端口默认开放"
-    fi
-    pause_return
-;;
-2)
-    echo "🐳 Docker 容器端口:"
-    if require_docker; then
-        echo "--------------------------------------------------------------------------------------------------------------------------------"
-        printf "%-20s %-20s %s\n" "容器名称" "状态" "PORTS"
-        echo "--------------------------------------------------------------------------------------------------------------------------------"
-        docker ps --format "{{.Names}}\t{{.Status}}\t{{.Ports}}" 2>/dev/null | while IFS=$'\t' read -r name status ports; do
-            status_clean=$(echo "$status" | sed -E 's/\s*\([^)]*\)//g')
-
-            status_cn="$status_clean"
-            status_cn=$(echo "$status_cn" | sed -E 's/Up ([0-9]+) seconds?/已运行 \1 秒/')
-            status_cn=$(echo "$status_cn" | sed -E 's/Up ([0-9]+) minutes?/已运行 \1 分钟/')
-            status_cn=$(echo "$status_cn" | sed -E 's/Up ([0-9]+) hours?/已运行 \1 小时/')
-            status_cn=$(echo "$status_cn" | sed -E 's/Up ([0-9]+) days?/已运行 \1 天/')
-            status_cn=$(echo "$status_cn" | sed -E 's/Up ([0-9]+) weeks?/已运行 \1 周/')
-            status_cn=$(echo "$status_cn" | sed -E 's/Up ([0-9]+) months?/已运行 \1 月/')
-            status_cn=$(echo "$status_cn" | sed -E 's/Up ([0-9]+) years?/已运行 \1 年/')
-            status_cn=$(echo "$status_cn" | sed -E 's/Exited \(0\)/已停止/')
-
-            if [[ "$status_cn" =~ ^Restarting ]]; then
-                status_cn=$(echo "$status_cn" | sed -E 's/Restarting/重启中/')
-                status_cn=$(echo "$status_cn" | sed -E 's/ seconds? ago/秒前/')
-                status_cn=$(echo "$status_cn" | sed -E 's/ minutes? ago/分钟前/')
-                status_cn=$(echo "$status_cn" | sed -E 's/ hours? ago/小时前/')
-                status_cn=$(echo "$status_cn" | sed -E 's/ days? ago/天前/')
-                status_cn=$(echo "$status_cn" | sed -E 's/ weeks? ago/周前/')
-                status_cn=$(echo "$status_cn" | sed -E 's/ months? ago/月前/')
-                status_cn=$(echo "$status_cn" | sed -E 's/ years? ago/年前/')
-            fi
-
-            printf "%-20s %-20s %s\n" "$name" "$status_cn" "$ports"
-        done
-        echo "--------------------------------------------------------------------------------------------------------------------------------"
-    fi
-    pause_return
-;;
-3)
-    if ! require_docker; then
-        pause_return
-        return
-    fi
-    if ! check_runlike; then
-        echo "⚠️ runlike 镜像不可用，无法重建容器"
-        pause_return
-        return
-    fi
-
-    local container raw_mappings mappings new_mappings
-    local i sel token idx new_hport in_use owner cont changed confirm
-    local image_name run_cmd new_p_args first m new_cmd exec_confirm
-    local cport hip hport cport2 hip2 hport2 dup m2
-    local bind_ip container_port proto display_ip
-    local backup_name safe_name net
-
-    container=$(select_containers single "📦 请选择要修改端口映射的容器：") || { pause_return; return; }
-    if [ -z "$container" ]; then
-        echo "⚠️ 未选择容器"
-        pause_return
-        return
-    fi
-
-    raw_mappings=()
-    while IFS= read -r line; do
-        [ -n "$line" ] && raw_mappings+=("$line")
-    done < <(docker inspect "$container" --format '{{range $cp, $hps := .NetworkSettings.Ports}}{{if $hps}}{{range $hps}}{{$cp}}|{{.HostIp}}|{{.HostPort}}{{"\n"}}{{end}}{{end}}{{end}}' 2>/dev/null)
-
-    mappings=()
-    for m in "${raw_mappings[@]}"; do
-        IFS='|' read -r cport hip hport <<< "$m"
-        if [ "$hip" = "::" ]; then
-            dup=false
-            for m2 in "${raw_mappings[@]}"; do
-                IFS='|' read -r cport2 hip2 hport2 <<< "$m2"
-                if [ "$cport" = "$cport2" ] && [ "$hport" = "$hport2" ] && [ "$hip2" != "::" ]; then
-                    dup=true
-                    break
-                fi
-            done
-            [ "$dup" = true ] && continue
-        fi
-        mappings+=("$m")
-    done
-
-    if [ ${#mappings[@]} -eq 0 ]; then
-        echo "⚠️ 容器 $container 没有端口映射，无法修改"
-        echo "💡 提示：如果容器使用 host 网络模式，请直接修改容器内服务端口"
-        pause_return
-        return
-    fi
-
-    echo "📋 容器 $container 当前端口映射："
-    echo "---------------------------------------------------"
-    i=1
-    for m in "${mappings[@]}"; do
-        IFS='|' read -r cport hip hport <<< "$m"
-        display_ip="${hip:-0.0.0.0}"
-        [ "$display_ip" = "0.0.0.0" ] && display_ip="*"
-        [ "$display_ip" = "::" ] && display_ip="[::]"
-        echo "$i) 主机 ${display_ip}:${hport} → 容器 ${cport}"
-        ((i++))
-    done
-    echo "---------------------------------------------------"
-    echo "📦 支持单选或多选（用空格分隔，如: 1 或 1 3 5）"
-    echo "0) 取消"
-    read -r -p "请输入要修改的映射序号: " sel
-
-    if [ -z "$sel" ] || [ "$sel" = "0" ]; then
-        echo "已取消"
-        pause_return
-        return
-    fi
-
-    new_mappings=("${mappings[@]}")
-    changed=false
-
-    for token in $sel; do
-        if ! [[ "$token" =~ ^[0-9]+$ ]] || [ "$token" -lt 1 ] || [ "$token" -gt ${#mappings[@]} ]; then
-            continue
-        fi
-        idx=$((token - 1))
-        IFS='|' read -r cport hip hport <<< "${mappings[$idx]}"
-
-        echo "---------------------------------------------------"
-        echo "📋 当前映射: 主机 ${hip:-0.0.0.0}:${hport} → 容器 ${cport}"
-        read -r -p "请输入新的主机端口（回车保持不变）: " new_hport
-
-        if [ -z "$new_hport" ] || [ "$new_hport" = "$hport" ]; then
-            continue
-        fi
-
-        if ! [[ "$new_hport" =~ ^[0-9]+$ ]] || [ "$new_hport" -lt 1 ] || [ "$new_hport" -gt 65535 ]; then
-            echo "⚠️ 无效端口，跳过"
-            continue
-        fi
-
-        in_use=false
-        if command -v lsof >/dev/null 2>&1; then
-            if lsof -nP -iTCP:"$new_hport" -sTCP:LISTEN -t >/dev/null 2>&1 || \
-               lsof -nP -iUDP:"$new_hport" -t >/dev/null 2>&1; then
-                in_use=true
-            fi
-        elif command -v ss >/dev/null 2>&1; then
-            if ss -tlnH 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${new_hport}\$" || \
-               ss -ulnH 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${new_hport}\$"; then
-                in_use=true
-            fi
-        elif command -v netstat >/dev/null 2>&1; then
-            if netstat -tuln 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${new_hport}\$"; then
-                in_use=true
-            fi
-        fi
-
-        if [ "$in_use" = true ]; then
-            owner=$(docker ps --format "{{.Names}}\t{{.Ports}}" | grep -E ":${new_hport}->" | awk '{print $1}' | head -n1)
-            if [ "$owner" = "$container" ]; then
-                echo "ℹ️ 端口 $new_hport 已被当前容器本身占用，跳过检查"
-            else
-                echo "⚠️ 端口 $new_hport 已被占用${owner:+（容器: $owner）}"
-                read -r -p "是否仍要继续？(Y/N): " cont
-                [[ ! "$cont" =~ ^[Yy]$ ]] && continue
-            fi
-        fi
-
-        new_mappings[$idx]="${cport}|${hip}|${new_hport}"
-        changed=true
-    done
-
-    if [ "$changed" = false ]; then
-        echo "ℹ️ 未做任何修改"
-        pause_return
-        return
-    fi
-
-    echo ""
-    echo "💡 修改后的端口映射："
-    for m in "${new_mappings[@]}"; do
-        IFS='|' read -r cport hip hport <<< "$m"
-        display_ip="${hip:-0.0.0.0}"
-        [ "$display_ip" = "0.0.0.0" ] && display_ip="*"
-        [ "$display_ip" = "::" ] && display_ip="[::]"
-        echo "   主机 ${display_ip}:${hport} → 容器 ${cport}"
-    done
-    echo "---------------------------------------------------"
-    echo "⚠️ Docker 不支持热修改端口，需重建容器才能生效"
-    read -r -p "确认重建容器以应用新端口？(Y/N): " confirm
-    if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
-        echo "已取消"
-        pause_return
-        return
-    fi
-
-    image_name=$(docker inspect "$container" --format '{{.Config.Image}}' 2>/dev/null)
-    if [ -z "$image_name" ]; then
-        echo "⚠️ 无法获取容器镜像名称"
-        pause_return
-        return
-    fi
-
-    echo "🔍 正在生成容器启动命令..."
-    if ! run_cmd=$(docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$RUNLIKE_IMAGE" "$container" 2>/dev/null); then
-        echo "⚠️ 无法获取容器启动命令（runlike 执行失败）"
-        pause_return
-        return
-    fi
-    if [ -z "$run_cmd" ]; then
-        echo "⚠️ 获取的启动命令为空"
-        pause_return
-        return
-    fi
-
-    new_p_args=""
-    first=true
-    for m in "${new_mappings[@]}"; do
-        IFS='|' read -r cport hip hport <<< "$m"
-        container_port="${cport%/*}"
-        proto="tcp"
-        [[ "$cport" == *"/"* ]] && proto="${cport##*/}"
-
-        if [ "$first" = true ]; then
-            first=false
-        else
-            new_p_args+=" "
-        fi
-
-        bind_ip=""
-        if [ -n "$hip" ] && [ "$hip" != "0.0.0.0" ] && [ "$hip" != "::" ] && [ "$hip" != "0.0.0.0/0" ]; then
-            bind_ip="${hip}:"
-        fi
-
-        if [ "$proto" = "udp" ]; then
-            new_p_args+="-p ${bind_ip}${hport}:${container_port}/udp"
-        else
-            new_p_args+="-p ${bind_ip}${hport}:${container_port}"
-        fi
-    done
-
-    new_cmd=$(echo "$run_cmd" | awk -v img="$image_name" -v ports="$new_p_args" '
-        {
-            split_at = 0
-            for (i = NF; i >= 1; i--) {
-                if ($i == img) { split_at = i; break }
-            }
-            if (split_at == 0) { print; next }
-
-            head = ""
-            for (i = 1; i < split_at; i++) {
-                if ($i == "-p" || $i == "--publish") { i++; continue }
-                if ($i ~ /^--publish=/) continue
-                head = head " " $i
-            }
-
-            tail = ""
-            for (i = split_at; i <= NF; i++) {
-                tail = tail " " $i
-            }
-            print head " " ports " " tail
-        }')
-    new_cmd=$(echo "$new_cmd" | sed 's/^ *//')
-    new_cmd=$(echo "$new_cmd" | sed -E 's/[[:space:]]+/ /g')
-
-    if ! echo "$new_cmd" | grep -qE '(^|[[:space:]])-d([[:space:]]|$)|--detach'; then
-        new_cmd=$(echo "$new_cmd" | sed 's/docker run/docker run -d/')
-    fi
-
-    echo ""
-    echo "📝 即将执行的启动命令："
-    echo "---------------------------------------------------"
-    echo "$new_cmd"
-    echo "---------------------------------------------------"
-    read -r -p "确认执行？(Y/N): " exec_confirm
-    if [[ ! "$exec_confirm" =~ ^[Yy]$ ]]; then
-        echo "已取消"
-        pause_return
-        return
-    fi
-
-    echo "🔧 检查并创建所需网络..."
-    sed -n 's/.*--network=\([^ ]*\).*/\1/p' <<< "$new_cmd" | sort -u | while read -r net; do
-        if [ -n "$net" ]; then
-            if ! docker network inspect "$net" >/dev/null 2>&1; then
-                echo "🌐 创建网络: $net"
-                docker network create "$net" >/dev/null 2>&1 || echo "⚠️ $net 创建失败，请手动检查"
-            else
-                echo "✅ 网络 $net 已存在"
-            fi
-        fi
-    done
-
-    backup_name="${container}-portbak-$(date +%s)"
-    echo "🛡️ 正在备份旧容器（重命名为 $backup_name）..."
-    if ! docker rename "$container" "$backup_name" >/dev/null 2>&1; then
-        echo "⚠️ 旧容器重命名失败，操作中止（未做任何修改）"
-        pause_return
-        return
-    fi
-    docker stop "$backup_name" >/dev/null 2>&1 || true
-
-    echo "🚀 使用新端口启动容器..."
-    # new_cmd 由 runlike 输出经 awk 改写端口后得到，必须经 shell 解析；执行前先校验它确实是一条 docker run 命令
-    if [[ "$new_cmd" =~ ^[[:space:]]*docker[[:space:]]+run[[:space:]] ]] && eval "$new_cmd" && docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null | grep -q '^true$'; then
-        sleep 1
-        echo "✅ 容器已重建，端口映射修改完成"
-        echo ""
-        safe_name="${container//./\\.}"
-        docker ps --filter "name=^${safe_name}$" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
-        echo ""
-        echo "🗑 自动删除备份容器: $backup_name"
-        docker rm -f "$backup_name" >/dev/null 2>&1 && echo "✅ 备份容器已删除"
-    else
-        echo "⚠️ 容器启动失败，正在自动回滚..."
-        docker rm -f "$container" >/dev/null 2>&1 || true
-        docker rename "$backup_name" "$container" >/dev/null 2>&1 || true
-        docker start "$container" >/dev/null 2>&1 || true
-        echo "✅ 已自动回滚到旧容器 $container"
-        echo "💡 失败的命令（可手动调试）："
-        echo "$new_cmd"
-    fi
-    pause_return
-;;
-4)
-            if [ "$EUID" -ne 0 ]; then
-                echo "错误：请以 root 权限运行"
-                pause_return
-                return
-            fi
-
-            local SSH_CONFIG="/etc/ssh/sshd_config"
-            local BACKUP_SUFFIX=".bak.$(date +%Y%m%d_%H%M%S)"
-            local BACKUP_FILE="${SSH_CONFIG}${BACKUP_SUFFIX}"
-
-            if [ ! -f "$SSH_CONFIG" ]; then
-                echo "⚠️ 未找到 SSH 配置文件: $SSH_CONFIG"
-                pause_return
-                return
-            fi
-
-            local current_port
-            current_port=$(grep -E '^[[:space:]]*Port[[:space:]]+[0-9]+' "$SSH_CONFIG" | awk '{print $2}' | head -n1)
-            if [ -z "$current_port" ]; then
-                current_port="22 (默认)"
-            fi
-
-            echo "📌 当前 SSH 端口: $current_port"
-            read -r -p "请输入新的 SSH 端口 (1~65535 回车取消): " new_port
-            if [ -z "$new_port" ]; then
-                echo "已取消"
-                pause_return
-                return
-            fi
-
-            if ! [[ "$new_port" =~ ^[0-9]+$ ]] || [ "$new_port" -lt 1 ] || [ "$new_port" -gt 65535 ]; then
-                echo "⚠️ 端口必须为数字且在 1~65535 之间"
-                pause_return
-                return
-            fi
-
-            if [ "$new_port" -eq "$current_port" ]; then
-                echo "ℹ️ 新端口与当前端口相同，无需修改"
-                pause_return
-                return
-            fi
-
-            if command -v ss &>/dev/null; then
-                if ss -tln | grep -q ":${new_port} " || ss -uln | grep -q ":${new_port} "; then
-                    echo "⚠️ 端口 $new_port 已被占用，请选择其他端口"
-                    pause_return
-                    return
-                fi
-            elif command -v netstat &>/dev/null; then
-                if netstat -tuln | grep -q ":${new_port} "; then
-                    echo "⚠️ 端口 $new_port 已被占用，请选择其他端口"
-                    pause_return
-                    return
-                fi
-            else
-                echo "⚠️ 无法检测端口占用（缺少 ss/netstat），请手动确认"
-            fi
-
-            cp "$SSH_CONFIG" "$BACKUP_FILE"
-            echo "✅ 已备份配置文件到: $BACKUP_FILE"
-
-            if grep -qE '^[[:space:]]*Port[[:space:]]+[0-9]+' "$SSH_CONFIG"; then
-                sed -i "s/^[[:space:]]*Port[[:space:]]\+[0-9]\+/Port $new_port/" "$SSH_CONFIG"
-            else
-                echo "Port $new_port" >> "$SSH_CONFIG"
-            fi
-
-            local fw_updated=false
-            if command -v ufw &>/dev/null && ufw status | grep -qiE 'active|启用'; then
-                echo "🔓 检测到 ufw 防火墙，正在放行新端口 $new_port ..."
-                if ufw allow "$new_port"/tcp >/dev/null 2>&1; then
-                    echo "✅ ufw 已放行端口 $new_port/tcp"
-                    fw_updated=true
-                    if [ "$current_port" != "22 (默认)" ]; then
-                        echo "💡 旧端口 $current_port 仍在防火墙规则中，您可手动移除: ufw delete allow $current_port/tcp"
-                    fi
-                else
-                    echo "⚠️ ufw 放行失败，请手动处理"
-                fi
-            elif command -v firewall-cmd &>/dev/null && systemctl is-active --quiet firewalld; then
-                echo "🔓 检测到 firewalld，正在放行新端口 $new_port ..."
-                if firewall-cmd --permanent --add-port="$new_port"/tcp >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1; then
-                    echo "✅ firewalld 已放行端口 $new_port/tcp"
-                    fw_updated=true
-                    if [ "$current_port" != "22 (默认)" ]; then
-                        echo "💡 旧端口 $current_port 仍在规则中，可手动移除: firewall-cmd --permanent --remove-port=$current_port/tcp && firewall-cmd --reload"
-                    fi
-                else
-                    echo "⚠️ firewalld 放行失败，请手动处理"
-                fi
-            else
-                echo -e "\033[1;33m⚠️ 未检测到 ufw/firewalld，请手动放行端口 $new_port（如需要）\033[0m"
-            fi
-
-            printf "🔄 正在重启 SSH 服务..."
-            local restart_cmd=""
-            if systemctl list-units --type=service --all | grep -q 'sshd\.service'; then
-                restart_cmd="systemctl restart sshd"
-            elif systemctl list-units --type=service --all | grep -q 'ssh\.service'; then
-                restart_cmd="systemctl restart ssh"
-            elif [ -f /etc/init.d/ssh ]; then
-                restart_cmd="/etc/init.d/ssh restart"
-            else
-                echo " ⚠️ 无法自动重启，请手动重启"
-            fi
-
-            if [ -n "$restart_cmd" ]; then
-                if $restart_cmd >/dev/null 2>&1; then
-                    echo " ✅"
-                else
-                    echo " ❌"
-                    echo "⚠️ SSH 服务重启失败，正在回滚配置..."
-                    cp "$BACKUP_FILE" "$SSH_CONFIG"
-                    if [ "$fw_updated" = true ] && command -v ufw &>/dev/null; then
-                        ufw delete allow "$new_port"/tcp >/dev/null 2>&1
-                    elif [ "$fw_updated" = true ] && command -v firewall-cmd &>/dev/null; then
-                        firewall-cmd --permanent --remove-port="$new_port"/tcp >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1
-                    fi
-                    $restart_cmd >/dev/null 2>&1
-                    echo "❌ 回滚完成，已恢复原配置"
-                    pause_return
-                    return
-                fi
-            fi
-
-            echo -e "\033[1;32m✅ SSH 端口已修改为: $new_port\033[0m"
-            echo -e "\033[1;33m🔔 重要：请保持当前 SSH 连接不要关闭，另开一个终端测试新端口连接，确认可用后再退出。\033[0m"
-            echo "   若连接失败，请使用备份文件 $BACKUP_FILE 手动恢复。"
-            echo
-            read -r -p "新端口测试成功？是否删除本次备份？(Y/N): " del_bak
-            if [[ "$del_bak" =~ ^[Yy]$ ]]; then
-                rm -f "$BACKUP_FILE"
-                echo -e "\033[1;32m✅ 已删除备份文件\033[0m"
-            else
-                echo -e "\033[1;36mℹ️ 备份已保留，如需手动删除请执行: rm -f $BACKUP_FILE\033[0m"
-            fi
-            pause_return
-;;
-5)
-    set +e
-
-    if ! ensure_cmd lsof; then
-        echo "⚠️ lsof 安装失败，无法检测端口"
-        pause_return
-        set -e
-        return
-    fi
-
-    echo "🔍 检测/释放端口"
-    read -r -p "输入要检测的端口(多个空格分隔, 0 取消, A 释放所有): " ports
-    if [ -z "$ports" ] || [ "$ports" = "0" ]; then
-        echo "已取消"
-        pause_return
-        set -e
-        return
-    fi
-
-    if [[ "$ports" =~ ^[aA]$ ]]; then
-        echo "⚠️ 警告：一键释放会结束所有占用端口的容器和系统进程"
-        read -r -p "确认执行? (Y/N): " yn
-        if [[ ! "$yn" =~ ^[Yy]$ ]]; then
-            echo "↩️ 已取消操作"
-            pause_return
-            set -e
-            return
-        fi
-
-        if command -v docker >/dev/null 2>&1; then
-            docker ps --format "{{.Names}}\t{{.Ports}}" 2>/dev/null | while IFS=$'\t' read -r name ports; do
-                [[ -z "$ports" ]] && continue
-                echo "🐳 停止容器 $name 释放端口..."
-                docker stop "$name" >/dev/null 2>&1 && echo "✅ 容器 $name 已停止（端口释放）"
-            done
-        fi
-
-        for pid in $(lsof -t -iTCP -sTCP:LISTEN 2>/dev/null); do
-            [ -z "$pid" ] && continue
-            PROC_NAME=$(ps -p $pid -o comm= 2>/dev/null)
-            PORTS=$(lsof -Pan -p $pid -iTCP -sTCP:LISTEN 2>/dev/null | awk -F'[:()]' '{print $2}' | xargs)
-            echo "🖥️ 进程: $PROC_NAME | PID: $pid | 端口: $PORTS | 状态: 监听中"
-            kill -9 $pid >/dev/null 2>&1 && echo "✅ 已结束 $PROC_NAME (PID=$pid)" || echo "⚠️ 结束失败 PID=$pid"
-        done
-
-        echo "🔥 已一键释放所有占用端口"
-        pause_return
-        set -e
-        return
-    fi
-
-    for port in $ports; do
-        echo "📌 端口: $port"
-
-        if command -v docker >/dev/null 2>&1; then
-            DOCKER=$(docker ps --format "{{.Names}}\t{{.Ports}}" 2>/dev/null | grep -F ":$port->")
-            if [ -n "$DOCKER" ]; then
-                CONTAINER=$(echo "$DOCKER" | awk '{print $1}')
-                read -r -p "🐳 Docker 占用, 是否停止容器 $CONTAINER ? (Y/N): " yn
-                if [[ "$yn" =~ ^[Yy]$ ]]; then
-                    if docker stop "$CONTAINER" >/dev/null 2>&1; then
-                        echo "✅ 已停止容器 $CONTAINER（端口释放）"
-                    else
-                        echo "⚠️ 停止容器 $CONTAINER 失败"
-                    fi
-                else
-                    echo "↩️ 已取消释放（容器 $CONTAINER 继续运行）"
-                fi
-                continue
-            fi
-        fi
-
-        PIDS=$(lsof -t -i ":$port" -sTCP:LISTEN 2>/dev/null | tr '\n' ' ')
-        if [ -n "$PIDS" ]; then
-            echo "📋 以下进程占用端口 $port："
-            echo "------------------------------------------------------------"
-            printf "%-10s %-12s %s\n" "PID" "用户" "命令"
-            for pid in $PIDS; do
-                PROC_INFO=$(ps -p "$pid" -o pid,user,cmd --no-headers 2>/dev/null)
-                if [ -n "$PROC_INFO" ]; then
-                    echo "$PROC_INFO"
-                else
-                    printf "%-10s %-12s %s\n" "$pid" "未知" "（进程信息获取失败）"
-                fi
-            done
-            echo "------------------------------------------------------------"
-            echo "请选择操作："
-            echo "  Y) 释放所有进程"
-            echo "  A) 逐个确认释放"
-            echo "  N) 取消"
-            read -r -p "请选择 [Y/A/N]: " choice
-            case "$choice" in
-                [Yy])
-                    for pid in $PIDS; do
-                        echo "终止进程 PID=$pid ..."
-                        kill "$pid" 2>/dev/null || true
-                        sleep 1
-                        if ! kill -0 "$pid" 2>/dev/null; then
-                            echo "✅ 已终止 PID=$pid"
-                        else
-                            kill -9 "$pid" 2>/dev/null || true
-                            echo "🔥 已强制终止 PID=$pid"
-                        fi
-                    done
-                    echo "✅ 端口 $port 已释放"
-                    ;;
-                [Aa])
-                    for pid in $PIDS; do
-                        PROC_INFO=$(ps -p "$pid" -o pid,user,cmd --no-headers 2>/dev/null)
-                        read -r -p "是否终止进程 $PROC_INFO ? (Y/N): " yn
-                        if [[ "$yn" =~ ^[Yy]$ ]]; then
-                            kill "$pid" 2>/dev/null || true
-                            sleep 1
-                            if ! kill -0 "$pid" 2>/dev/null; then
-                                echo "✅ 已终止 PID=$pid"
-                            else
-                                kill -9 "$pid" 2>/dev/null || true
-                                echo "🔥 已强制终止 PID=$pid"
-                            fi
-                        else
-                            echo "↩️ 已跳过 PID=$pid"
-                        fi
-                    done
-                    echo "✅ 操作完成"
-                    ;;
-                *)
-                    echo "↩️ 已取消释放"
-                    ;;
-            esac
-        else
-            echo "✅ 端口 $port 未被占用"
-        fi
-    done
-
-    pause_return
-    set -e
-;;
-6)
-    echo "🔓 开放端口"
-    if ! command -v ufw >/dev/null 2>&1; then
-        echo "⚠️ 系统未安装 ufw"
-        pause_return
-        return
-    fi
-
-    read -r -p "输入要开放的端口(多个空格分隔,0 取消): " ports
-    if [ -z "$ports" ] || [ "$ports" = "0" ]; then
-        echo "已取消"
-    else
-        for port in $ports; do
-            if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -le 0 ] || [ "$port" -gt 65535 ]; then
-                echo "⚠️ 非法端口: $port"
-                continue
-            fi
-            ufw allow "$port" >/dev/null 2>&1 && echo "✅ 端口 $port 已开放" || echo "⚠️ 端口 $port 开放失败"
-        done
-    fi
-    pause_return
-;;
-0)
-            break
-            ;;
-*)
+        1) show_ufw_ports ;;
+        2) show_container_ports ;;
+        3) change_container_port ;;
+        4) manage_ssh_port ;;
+        5) detect_release_port ;;
+        6) open_ufw_ports ;;
+        0) break ;;
+        *)
             echo "⚠️ 无效选择"
             pause_return
             ;;
     esac
 }
-
 # ===================== 主菜单选项 16：容器管理 =====================
 # 容器实时监控
 show_container_stats() {
@@ -4479,7 +4683,7 @@ enter_container_shell() {
     }
 
     local running_containers
-    running_containers=$(docker ps --format "{{.Names}}")
+    running_containers=$(docker ps --format "{{.Names}}" 2>/dev/null || true)
     if [ -z "$running_containers" ]; then
         echo "⚠️ 没有正在运行的容器"
         pause_return
@@ -4497,8 +4701,8 @@ enter_container_shell() {
     echo "0) 取消"
     read -r -p "请输入序号: " sel
 
-    if [[ -z "$sel" ]]; then
-        echo "⚠️ 无效选择"
+    if ! [[ "$sel" =~ ^[0-9]+$ ]]; then
+        echo "⚠️ 无效选择：请输入数字序号"
         pause_return
         return
     fi
@@ -4548,9 +4752,9 @@ docker_health_report() {
     echo "=================="
 
     local running stopped total
-    running=$(docker ps -q | wc -l | awk '{print $1}')
-    stopped=$(docker ps -aq --filter status=exited --filter status=created | wc -l | awk '{print $1}')
-    total=$(docker ps -aq | wc -l | awk '{print $1}')
+    running=$(docker ps -q 2>/dev/null | wc -l | awk '{print $1}' || true)
+    stopped=$(docker ps -aq --filter status=exited --filter status=created 2>/dev/null | wc -l | awk '{print $1}' || true)
+    total=$(docker ps -aq 2>/dev/null | wc -l | awk '{print $1}' || true)
     echo "容器总数: $total"
     echo "运行中: $running"
     echo "已停止: $stopped"
@@ -4570,12 +4774,12 @@ docker_health_report() {
     while IFS=$'\t' read -r name status_raw; do
         status_display=$(format_container_status "$status_raw")
 
-        # 一次 inspect 取出状态、启动时间、重启次数、镜像和健康状态，避免每个容器调 5 次 docker inspect
+        # 一次 inspect + 一次 jq 取出全部字段，避免每个容器起 5 次 jq 进程（字段用 \x1f 分隔，空字段也能正确分列）
         local inspect_json
         inspect_json=$(docker inspect "$name" 2>/dev/null) || continue
-        state=$(echo "$inspect_json" | jq -r '.[0].State.Status // empty')
+        local state started restart_count image health
+        IFS=$'\x1f' read -r state started restart_count image health <<< "$(echo "$inspect_json" | jq -r '[.[0].State.Status // "", .[0].State.StartedAt // "", .[0].RestartCount // 0, .[0].Config.Image // "", .[0].State.Health.Status // ""] | join("\u001f")')"
         if [ "$state" = "running" ]; then
-            started=$(echo "$inspect_json" | jq -r '.[0].State.StartedAt // empty')
             started=$(date -d "$started" +%s 2>/dev/null || echo 0)
             now=$(date +%s)
             uptime_seconds=$((now - started))
@@ -4592,9 +4796,6 @@ docker_health_report() {
             uptime="stopped"
         fi
 
-        restart_count=$(echo "$inspect_json" | jq -r '.[0].RestartCount // 0')
-        image=$(echo "$inspect_json" | jq -r '.[0].Config.Image // empty')
-        health=$(echo "$inspect_json" | jq -r '.[0].State.Health.Status // empty')
         [ -z "$health" ] && health="none"
 
         line=$(printf "%-20s %-22s %-30s %-12s %-12s %-10s" "$name" "$status_display" "$image" "$uptime" "$restart_count" "$health")
@@ -4609,7 +4810,7 @@ docker_health_report() {
     if [ -n "$(docker ps -q)" ]; then
         docker stats --no-stream --format "{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}\t{{.NetIO}}\t{{.BlockIO}}" \
             | sort -k2 -hr \
-            | awk 'BEGIN {
+            | awk -F'\t' 'BEGIN {
                 printf "%-20s %-8s %-20s %-6s %-16s %-16s\n", "NAME", "CPU", "MEMORY", "MEM%", "NET I/O", "BLOCK I/O"
             }
             {
@@ -4715,15 +4916,23 @@ config_log_rotation() {
 
     tmp_json=$(mktemp)
     if command -v jq &>/dev/null; then
+        local jq_ok=true
         if [ -f /etc/docker/daemon.json ]; then
             jq --arg size "$DOCKER_LOG_MAX_SIZE" --arg file "$DOCKER_LOG_MAX_FILE" \
                '. + {"log-driver": "json-file", "log-opts": {"max-size": $size, "max-file": $file}}' \
-               /etc/docker/daemon.json > "$tmp_json"
+               /etc/docker/daemon.json > "$tmp_json" || jq_ok=false
         else
             jq -n --arg size "$DOCKER_LOG_MAX_SIZE" --arg file "$DOCKER_LOG_MAX_FILE" \
-               '{"log-driver": "json-file", "log-opts": {"max-size": $size, "max-file": $file}}' > "$tmp_json"
+               '{"log-driver": "json-file", "log-opts": {"max-size": $size, "max-file": $file}}' > "$tmp_json" || jq_ok=false
         fi
-        mv "$tmp_json" /etc/docker/daemon.json
+        if [ "$jq_ok" = true ]; then
+            [ -f /etc/docker/daemon.json ] && cp /etc/docker/daemon.json /etc/docker/daemon.json.bak
+            mv "$tmp_json" /etc/docker/daemon.json
+        else
+            echo "⚠️ 配置写入失败，daemon.json 未做修改"
+            rm -f "$tmp_json"
+            return 1
+        fi
     else
         cat >> /etc/docker/daemon.json <<EOF
 {
@@ -4751,7 +4960,13 @@ clean_stopped_and_unused() {
         return
     }
 
-    stopped_ids=$(docker ps -aq --filter "status=exited" --filter "status=created")
+    local stopped_ids stop_names dangling_images name confirm cid img
+    local need_protect all_images used_images to_delete_images
+    local deep_networks net build_cache_items has_build_cache
+    local cache_dry_run line id size cache_count cache_size
+    local volume_names vol
+
+    stopped_ids=$(docker ps -aq --filter "status=exited" --filter "status=created" 2>/dev/null || true)
     stop_names=()
     for cid in $stopped_ids; do
         name=$(docker inspect -f '{{.Name}}' "$cid" | sed 's/^\///')
@@ -4803,8 +5018,8 @@ clean_stopped_and_unused() {
 
     need_protect=$(protect_runlike_container)
 
-    all_images=$(docker images --format "{{.Repository}}:{{.Tag}}" | grep -v "<none>")
-    used_images=$(docker ps --format "{{.Image}}" | sort -u)
+    all_images=$(docker images --format "{{.Repository}}:{{.Tag}}" 2>/dev/null | grep -v "<none>" || true)
+    used_images=$(docker ps --format "{{.Image}}" 2>/dev/null | sort -u || true)
     to_delete_images=()
     while read -r img; do
         if ! echo "$used_images" | grep -qx "$img"; then
@@ -5057,8 +5272,8 @@ container_network_menu() {
                 fi
                 echo "0) 取消"
                 read -r -p "请选择要删除的网络序号: " sel
-                if [ -z "$sel" ]; then
-                    echo "⚠️ 无效选择"
+                if ! [[ "$sel" =~ ^[0-9]+$ ]]; then
+                    echo "⚠️ 无效选择：请输入数字序号"
                     pause_return
                     continue
                 fi
@@ -5068,6 +5283,8 @@ container_network_menu() {
                     continue
                 fi
                 local net_name="${networks[$((sel-1))]}"
+                read -r -p "确认删除网络 $net_name？(Y/N): " del_confirm
+                [[ ! "$del_confirm" =~ ^[Yy]$ ]] && echo "已取消" && pause_return && continue
                 docker network rm "$net_name" 2>/dev/null
                 if [ $? -eq 0 ]; then
                     echo "✅ 网络 $net_name 已删除"
@@ -5096,8 +5313,8 @@ container_network_menu() {
                 fi
                 echo "0) 取消"
                 read -r -p "请选择网络序号: " sel
-                if [ -z "$sel" ]; then
-                    echo "⚠️ 无效选择"
+                if ! [[ "$sel" =~ ^[0-9]+$ ]]; then
+                    echo "⚠️ 无效选择：请输入数字序号"
                     pause_return
                     continue
                 fi
@@ -5136,8 +5353,8 @@ container_network_menu() {
                 fi
                 echo "0) 取消"
                 read -r -p "请选择要断开的网络序号: " sel
-                if [ -z "$sel" ]; then
-                    echo "⚠️ 无效选择"
+                if ! [[ "$sel" =~ ^[0-9]+$ ]]; then
+                    echo "⚠️ 无效选择：请输入数字序号"
                     pause_return
                     continue
                 fi
@@ -5253,7 +5470,7 @@ export_image() {
         return
     }
     local images_list
-    images_list=$(docker images --format "{{.Repository}}:{{.Tag}}" | grep -v "<none>" | sort)
+    images_list=$(docker images --format "{{.Repository}}:{{.Tag}}" 2>/dev/null | grep -v "<none>" | sort || true)
     if [ -z "$images_list" ]; then
         echo "⚠️ 没有可导出的镜像"
         pause_return
@@ -5302,6 +5519,14 @@ export_image() {
         safe_name=$(echo "$selected_img" | tr '/' '_' | tr ':' '_')
         local output_file="${BACKUP_DIR}/${safe_name}.tar"
         echo "📦 正在导出镜像 $selected_img 到 $output_file"
+        local img_size_kb
+        img_size_kb=$(docker image inspect -f '{{.Size}}' "$selected_img" 2>/dev/null || echo 0)
+        img_size_kb=$((img_size_kb / 1024))
+        if ! require_disk_space "$BACKUP_DIR" "$img_size_kb" "导出镜像 $selected_img"; then
+            echo "⚠️ 跳过导出: $selected_img"
+            fail_count=$((fail_count + 1))
+            continue
+        fi
         if docker save -o "$output_file" "$selected_img" 2>/dev/null; then
             echo "✅ 导出完成，文件大小: $(du -h "$output_file" | cut -f1)"
             success_count=$((success_count + 1))
@@ -5399,19 +5624,19 @@ container_tools_menu() {
         read -r -p "请选择: " tool_opt
 
         case $tool_opt in
-            1) show_container_stats ;;
-            2) view_container_logs ;;
-            3) enter_container_shell ;;
-            4) show_disk_usage ;;
-            5) docker_health_report ;;
-            6) docker_security_audit ;;
-            7) config_log_rotation ;;
-            8) clean_stopped_and_unused ;;
-            9) export_container_start_cmd ;;
-            10) browse_container_files ;;
-            11) container_network_menu ;;
-            12) export_image ;;
-            13) import_image ;;
+            1) show_container_stats || true ;;
+            2) view_container_logs || true ;;
+            3) enter_container_shell || true ;;
+            4) show_disk_usage || true ;;
+            5) docker_health_report || true ;;
+            6) docker_security_audit || true ;;
+            7) config_log_rotation || true ;;
+            8) clean_stopped_and_unused || true ;;
+            9) export_container_start_cmd || true ;;
+            10) browse_container_files || true ;;
+            11) container_network_menu || true ;;
+            12) export_image || true ;;
+            13) import_image || true ;;
             0) return ;;
             *) echo "⚠️ 无效选择"; pause_return ;;
         esac
@@ -5425,6 +5650,8 @@ set_docker_mirror() {
         pause_return
         return
     }
+
+    local url
 
     if [ ${#DOCKER_REGISTRY_MIRROR_NAMES[@]} -ne ${#DOCKER_REGISTRY_MIRRORS[@]} ]; then
         echo "⚠️ 镜像预设名称与地址数量不一致，请检查 DOCKER_REGISTRY_MIRROR_NAMES / DOCKER_REGISTRY_MIRRORS"
@@ -5445,7 +5672,7 @@ set_docker_mirror() {
     local existing_mirrors=()
     if [ -f /etc/docker/daemon.json ]; then
         if command -v jq &>/dev/null; then
-            mirrors=$(jq -r '.["registry-mirrors"]? // [] | .[]' /etc/docker/daemon.json 2>/dev/null)
+            mirrors=$(jq -r '.["registry-mirrors"]? // [] | .[]' /etc/docker/daemon.json 2>/dev/null || true)
             if [ -n "$mirrors" ]; then
                 echo "$mirrors" | sed 's/^/  - /'
                 mapfile -t existing_mirrors <<< "$mirrors"
@@ -5572,15 +5799,24 @@ set_docker_mirror() {
 
             local tmp_file_del
             tmp_file_del=$(mktemp)
+            local jq_ok=true
             if [ ${#new_list[@]} -eq 0 ]; then
                 echo "ℹ️ 已删除全部镜像地址，将移除 registry-mirrors 配置"
-                jq 'del(.["registry-mirrors"])' /etc/docker/daemon.json > "$tmp_file_del"
+                jq 'del(.["registry-mirrors"])' /etc/docker/daemon.json > "$tmp_file_del" || jq_ok=false
             else
                 local json_arr_del
-                json_arr_del=$(printf '%s\n' "${new_list[@]}" | jq -R . | jq -s .)
-                jq --argjson nm "$json_arr_del" '.["registry-mirrors"] = $nm' /etc/docker/daemon.json > "$tmp_file_del"
+                json_arr_del=$(printf '%s\n' "${new_list[@]}" | jq -R . | jq -s . || true)
+                jq --argjson nm "$json_arr_del" '.["registry-mirrors"] = $nm' /etc/docker/daemon.json > "$tmp_file_del" || jq_ok=false
             fi
-            mv "$tmp_file_del" /etc/docker/daemon.json
+            if [ "$jq_ok" = true ]; then
+                cp /etc/docker/daemon.json /etc/docker/daemon.json.bak
+                mv "$tmp_file_del" /etc/docker/daemon.json
+            else
+                echo "⚠️ 配置写入失败，daemon.json 未做修改"
+                rm -f "$tmp_file_del"
+                pause_return
+                return
+            fi
             echo "📝 配置文件已更新"
 
             echo "🔄 重启 Docker 服务..."
@@ -5677,15 +5913,22 @@ set_docker_mirror() {
 
     mkdir -p /etc/docker
     tmp_file=$(mktemp)
-    json_array=$(printf '%s\n' "${final_mirrors[@]}" | jq -R . | jq -s .)
+    json_array=$(printf '%s\n' "${final_mirrors[@]}" | jq -R . | jq -s . || true)
 
+    local jq_ok=true
     if [ -f /etc/docker/daemon.json ]; then
         jq --argjson new_mirrors "$json_array" \
            '.["registry-mirrors"] = $new_mirrors' \
-           /etc/docker/daemon.json > "$tmp_file"
+           /etc/docker/daemon.json > "$tmp_file" || jq_ok=false
     else
         jq -n --argjson new_mirrors "$json_array" \
-           '{ "registry-mirrors": $new_mirrors }' > "$tmp_file"
+           '{ "registry-mirrors": $new_mirrors }' > "$tmp_file" || jq_ok=false
+    fi
+    if [ "$jq_ok" = false ]; then
+        echo "⚠️ 配置写入失败，daemon.json 未做修改"
+        rm -f "$tmp_file"
+        pause_return
+        return 1
     fi
 
     local need_restart=false
@@ -5707,6 +5950,7 @@ set_docker_mirror() {
         echo "  - $url"
     done
 
+    [ -f /etc/docker/daemon.json ] && cp /etc/docker/daemon.json /etc/docker/daemon.json.bak
     mv "$tmp_file" /etc/docker/daemon.json
     echo "📝 写入配置完成"
     echo "🔄 重启 Docker 服务..."
@@ -5741,7 +5985,17 @@ switch_lang() {
             fi
         fi
 
-        echo "zh_CN.UTF-8 UTF-8" > /etc/locale.gen
+        # 只增补目标行，不覆盖整个文件（先备份原文件）
+        if [ -f /etc/locale.gen ]; then
+            cp /etc/locale.gen "/etc/locale.gen.bak.$(date +%Y%m%d_%H%M%S)"
+            if grep -qE '^[[:space:]]*#[[:space:]]*zh_CN\.UTF-8[[:space:]]+UTF-8' /etc/locale.gen; then
+                sed -i -E 's/^[[:space:]]*#[[:space:]]*(zh_CN\.UTF-8[[:space:]]+UTF-8)/\1/' /etc/locale.gen
+            elif ! grep -qE '^[[:space:]]*zh_CN\.UTF-8[[:space:]]+UTF-8' /etc/locale.gen; then
+                echo "zh_CN.UTF-8 UTF-8" >> /etc/locale.gen
+            fi
+        else
+            echo "zh_CN.UTF-8 UTF-8" > /etc/locale.gen
+        fi
 
         if [[ "$(locale -a 2>/dev/null || true)" != *"zh_CN.utf8"* ]]; then
             echo "正在编译语言环境..."
@@ -5754,7 +6008,11 @@ LANGUAGE=zh_CN:zh
 LC_ALL=zh_CN.UTF-8
 EOF
 
-        [ -f /etc/dpkg/dpkg.cfg.d/excludes ] && rm -f /etc/dpkg/dpkg.cfg.d/excludes > /dev/null 2>&1
+        if [ -f /etc/dpkg/dpkg.cfg.d/excludes ]; then
+            echo "ℹ️ 该文件会阻止安装语言包附带的文档，现将其备份后删除以便完整安装中文语言包"
+            cp /etc/dpkg/dpkg.cfg.d/excludes "/etc/dpkg/dpkg.cfg.d/excludes.bak.$(date +%Y%m%d_%H%M%S)"
+            rm -f /etc/dpkg/dpkg.cfg.d/excludes > /dev/null 2>&1
+        fi
 
     elif [[ "$OS" == "alpine" ]]; then
         apk add --no-cache musl-locales musl-locales-lang > /dev/null 2>&1
@@ -5773,6 +6031,8 @@ if [ "$EUID" -ne 0 ]; then
   echo "错误：请以 root 权限运行此脚本"
   return 1
 fi
+
+local SSHD_CONFIG TARGET_PATH
 
 case "$OS" in
     ubuntu|debian)
@@ -5839,41 +6099,42 @@ cat << 'EOF' > $TARGET_PATH
 GREEN='\033[1;32m'; CYAN='\033[1;96m'; YELLOW='\033[1;33m'; RED='\033[1;31m'; RESET='\033[0m'
 
 # 容器状态
-fmt_docker_status() {
+# 容器状态翻译（与主脚本 localize_time_ago + format_container_status 同一份逻辑）
+localize_time_ago() {
+    local s="$1"
+    s="${s//seconds ago/秒前}"
+    s="${s//minutes ago/分钟前}"
+    s="${s//hours ago/小时前}"
+    s="${s//days ago/天前}"
+    s="${s//weeks ago/周前}"
+    s="${s//months ago/月前}"
+    s="${s//years ago/年前}"
+    echo "$s"
+}
+
+format_container_status() {
     local status="$1"
-    status=$(echo "$status" | sed -E 's/\s*\([^)]*\)//g')
-    status=$(echo "$status" | sed -E 's/Up ([0-9]+) seconds?/已运行 \1 秒/')
-    status=$(echo "$status" | sed -E 's/Up About a minute/已运行 1 分钟/')
-    status=$(echo "$status" | sed -E 's/Up ([0-9]+) minutes?/已运行 \1 分钟/')
-    status=$(echo "$status" | sed -E 's/Up About an hour/已运行 1 小时/')
-    status=$(echo "$status" | sed -E 's/Up ([0-9]+) hours?/已运行 \1 小时/')
-    status=$(echo "$status" | sed -E 's/Up ([0-9]+) days?/已运行 \1 天/')
-    status=$(echo "$status" | sed -E 's/Up ([0-9]+) weeks?/已运行 \1 周/')
-    status=$(echo "$status" | sed -E 's/Up ([0-9]+) months?/已运行 \1 月/')
-    status=$(echo "$status" | sed -E 's/Up ([0-9]+) years?/已运行 \1 年/')
-    status=$(echo "$status" | sed -E 's/Exited \(0\)/已停止/')
-    status=$(echo "$status" | sed -E 's/Exited \(([0-9]+)\)/已退出(代码 \1)/')
-    status=$(echo "$status" | sed -E 's/Exited ([0-9]+) seconds? ago/已停止 \1 秒/')
-    status=$(echo "$status" | sed -E 's/Exited About a minute ago/已停止 1 分钟/')
-    status=$(echo "$status" | sed -E 's/Exited ([0-9]+) minutes? ago/已停止 \1 分钟/')
-    status=$(echo "$status" | sed -E 's/Exited About an hour ago/已停止 1 小时/')
-    status=$(echo "$status" | sed -E 's/Exited ([0-9]+) hours? ago/已停止 \1 小时/')
-    status=$(echo "$status" | sed -E 's/Exited ([0-9]+) days? ago/已停止 \1 天/')
-    status=$(echo "$status" | sed -E 's/Exited ([0-9]+) weeks? ago/已停止 \1 周/')
-    status=$(echo "$status" | sed -E 's/Exited ([0-9]+) months? ago/已停止 \1 月/')
-    status=$(echo "$status" | sed -E 's/Exited ([0-9]+) years? ago/已停止 \1 年/')
-    status=$(echo "$status" | sed -E 's/Created/已创建/')
-    if [[ "$status" =~ ^Restarting ]]; then
-        status=$(echo "$status" | sed -E 's/Restarting/重启中/')
-        status=$(echo "$status" | sed -E 's/ seconds? ago/秒前/')
-        status=$(echo "$status" | sed -E 's/ minutes? ago/分钟前/')
-        status=$(echo "$status" | sed -E 's/ hours? ago/小时前/')
-        status=$(echo "$status" | sed -E 's/ days? ago/天前/')
-        status=$(echo "$status" | sed -E 's/ weeks? ago/周前/')
-        status=$(echo "$status" | sed -E 's/ months? ago/月前/')
-        status=$(echo "$status" | sed -E 's/ years? ago/年前/')
+    if [[ "$status" == Up* ]]; then
+        echo "🟢 运行中"
+    elif [[ "$status" == Exited* ]]; then
+        echo "🔴 已停止"
+    elif [[ "$status" == Created* ]]; then
+        status=$(localize_time_ago "${status/Created/已创建}")
+        echo "🟡 $status"
+    elif [[ "$status" == Restarting* ]]; then
+        status=$(localize_time_ago "${status/Restarting/重启中}")
+        echo "🟡 $status"
+    elif [[ "$status" == Paused* ]]; then
+        echo "🟡 已暂停"
+    elif [[ "$status" == Dead* ]]; then
+        echo "🟡 已死亡"
+    else
+        echo "🟡 $status"
     fi
-    echo "$status"
+}
+
+fmt_docker_status() {
+    format_container_status "$1"
 }
 
 # 基础信息采集
@@ -5881,7 +6142,7 @@ USER_NAME=$(whoami)
 HOSTNAME=$(hostname)
 OS_VER=$(grep "PRETTY_NAME" /etc/os-release | cut -d '"' -f2)
 KERNEL_VER=$(uname -r)
-ISP_INFO=$(curl -s ipinfo.io/org)
+ISP_INFO=$(curl -s -m 2 ipinfo.io/org 2>/dev/null || true)
 TCP_TOTAL=$(ss -ant --no-header | wc -l)
 UDP_SOCKETS=$(ss -uan | tail -n +2 | wc -l)
 TOTAL_PROCESSES=$(ps -e --no-headers | wc -l)
