@@ -2275,10 +2275,12 @@ update_selected_containers() {
             fi
 
             docker rm -f "$name" >/dev/null 2>&1
-            # run_cmd 由 runlike 根据容器自身配置生成，必须经 shell 解析；执行前先校验它确实是一条 docker run 命令
-            # 已知残留风险：前缀校验挡不住命令中的 $(...) 展开；批量循环内不做交互确认，改为执行前打印完整命令以便审计
+            # run_cmd 由 runlike 根据容器自身配置生成；用词法解析成数组执行，不经 shell 解析，命令中的 $(...) 不会被展开
+            # 批量循环内不做交互确认，改为执行前打印完整命令以便审计
             echo "   📝 执行启动命令: $run_cmd"
-            if [[ "$run_cmd" =~ ^[[:space:]]*docker[[:space:]]+run[[:space:]] ]] && eval "$run_cmd" >/dev/null 2>&1; then
+            local run_args=()
+            shell_split "$run_cmd" run_args
+            if [ "${run_args[0]:-}" = "docker" ] && [ "${run_args[1]:-}" = "run" ] && "${run_args[@]}" >/dev/null 2>&1; then
                 echo "   ✅ 已重建 $name"
 
                 if [ -n "$old_id" ]; then
@@ -4158,12 +4160,23 @@ done
 for ((arg_idx=img_idx; arg_idx<${#cmd_args[@]}; arg_idx++)); do
     new_args+=("${cmd_args[$arg_idx]}")
 done
-# 用 %q 重新转义，拼回可供 eval 执行的命令字符串
+# 展示用的命令字符串（仅用于打印与提取网络名）；实际执行用 new_args 数组，不经 eval
 new_cmd=$(printf '%q ' "${new_args[@]}")
 new_cmd="${new_cmd% }"
 
-if ! echo "$new_cmd" | grep -qE '(^|[[:space:]])-d([[:space:]]|$)|--detach'; then
-    new_cmd=$(echo "$new_cmd" | sed 's/docker run/docker run -d/')
+# 没有 -d/--detach 时，在数组的 docker run 后插入 -d，并同步更新展示字符串
+local has_detach=false
+local a
+for a in "${new_args[@]}"; do
+    if [ "$a" = "-d" ] || [ "$a" = "--detach" ]; then
+        has_detach=true
+        break
+    fi
+done
+if [ "$has_detach" = false ] && [ "${new_args[0]:-}" = "docker" ] && [ "${new_args[1]:-}" = "run" ]; then
+    new_args=(docker run -d "${new_args[@]:2}")
+    new_cmd=$(printf '%q ' "${new_args[@]}")
+    new_cmd="${new_cmd% }"
 fi
 
 echo ""
@@ -4200,9 +4213,8 @@ fi
 docker stop "$backup_name" >/dev/null 2>&1 || true
 
 echo "🚀 使用新端口启动容器..."
-# new_cmd 由 runlike 输出经数组解析改写端口后得到，必须经 shell 解析；执行前先校验它确实是一条 docker run 命令
-# 已知残留风险：前缀校验挡不住命令中的 $(...) 展开；此处执行前已向用户展示完整命令并经确认
-if [[ "$new_cmd" =~ ^[[:space:]]*docker[[:space:]]+run[[:space:]] ]] && eval "$new_cmd" && docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null | grep -q '^true$'; then
+# 执行用 new_args 数组（new_cmd 仅用于展示与提取网络名），不经 shell 解析，命令中的 $(...) 不会被展开；此处执行前已向用户展示完整命令并经确认
+if [ "${new_args[0]:-}" = "docker" ] && [ "${new_args[1]:-}" = "run" ] && "${new_args[@]}" && docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null | grep -q '^true$'; then
     sleep "$WAIT_CONTAINER_REBUILD"
     echo "✅ 容器已重建，端口映射修改完成"
     echo ""
