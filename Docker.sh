@@ -1019,7 +1019,7 @@ require_disk_space() {
     local need_kb="$2"
     local purpose="$3"
     local avail_kb
-    avail_kb=$(df -k --output=avail "$dir" 2>/dev/null | tail -n1 | tr -d ' ')
+    avail_kb=$(df -k --output=avail "$dir" 2>/dev/null | tail -n1 | tr -d ' ' || true)
     if [ -z "$avail_kb" ]; then
         echo "⚠️ 无法获取 $dir 的磁盘空间信息，跳过检查" >&2
         return 0
@@ -1694,11 +1694,21 @@ EOF
 
     sort -u "$volume_paths_file" -o "$volume_paths_file" || true
     sed -i '/^[[:space:]]*$/d' "$volume_paths_file" || true
+    # 命名卷在 inspect 里是裸名（如 webdata），du/tar 按当前目录解析会失败；解析成 Docker 实际路径
+    local resolved_paths_file="${temp_dir}/volume_paths_resolved.txt"
+    while IFS= read -r vol_path; do
+        if [[ "$vol_path" = /* ]]; then
+            echo "$vol_path"
+        else
+            echo "/var/lib/docker/volumes/$vol_path/_data"
+        fi
+    done < "$volume_paths_file" > "$resolved_paths_file" || true
+    mv "$resolved_paths_file" "$volume_paths_file" || true
 
     if [ -s "$volume_paths_file" ]; then
         echo "📦 打包数据卷（绝对路径）..."
         local data_size_kb
-        data_size_kb=$(xargs -d '\n' -a "$volume_paths_file" du -sb 2>/dev/null | awk '{s+=$1} END {print int(s/1024)+1}')
+        data_size_kb=$(xargs -d '\n' -a "$volume_paths_file" du -sb 2>/dev/null | awk '{s+=$1} END {print int(s/1024)+1}' || true)
         [ -z "$data_size_kb" ] && data_size_kb=0
         if ! require_disk_space "$temp_dir" "$data_size_kb" "打包数据卷" || ! require_disk_space "$BACKUP_DIR" "$data_size_kb" "创建备份文件"; then
             echo "⚠️ 磁盘空间不足，取消备份" >&2
@@ -5176,7 +5186,7 @@ browse_container_files() {
 
     echo "当前容器: $container"
     printf "请输入要浏览的容器内绝对路径（回车则默认为 /）: "
-    read -r path < /dev/tty
+    read -r path < /dev/tty || true
     if [ -z "$path" ]; then
         path="/"
     fi
