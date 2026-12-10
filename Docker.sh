@@ -2450,7 +2450,9 @@ uninstall_selected_containers() {
             done
         fi
     done
-    delete_binds=($(printf '%s\n' "${delete_binds[@]}" | sort -u))
+    if [ ${#delete_binds[@]} -gt 0 ]; then
+        mapfile -t delete_binds < <(printf '%s\n' "${delete_binds[@]}" | sort -u)
+    fi
 
     echo ""
     echo "📦 即将卸载以下 ${#containers[@]} 个容器："
@@ -2542,7 +2544,8 @@ uninstall_selected_containers() {
     done
 
     if [ ${#deleted_dirs[@]} -gt 0 ]; then
-        local unique_dirs=($(printf '%s\n' "${deleted_dirs[@]}" | sort -u))
+        local unique_dirs=()
+        mapfile -t unique_dirs < <(printf '%s\n' "${deleted_dirs[@]}" | sort -u)
         for dir in "${unique_dirs[@]}"; do
             echo ""
             echo "✅ 已删除空父目录 $dir"
@@ -5943,18 +5946,11 @@ set_docker_mirror() {
         return 1
     fi
 
-    local need_restart=false
-    if [ -f /etc/docker/daemon.json ]; then
-        if ! cmp -s "$tmp_file" /etc/docker/daemon.json; then
-            need_restart=true
-        else
-            rm -f "$tmp_file"
-            echo "ℹ️ 配置未发生变化，无需重启 Docker"
-            pause_return
-            return
-        fi
-    else
-        need_restart=true
+    if [ -f /etc/docker/daemon.json ] && cmp -s "$tmp_file" /etc/docker/daemon.json; then
+        rm -f "$tmp_file"
+        echo "ℹ️ 配置未发生变化，无需重启 Docker"
+        pause_return
+        return
     fi
 
     echo "📦 将配置以下镜像源（共 ${#final_mirrors[@]} 个）："
