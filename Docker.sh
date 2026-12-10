@@ -1,6 +1,8 @@
 #!/bin/bash
 
-set -e
+# -e: 出错即退出；-o pipefail: 管道中任一命令失败即视为失败，避免 curl 下载失败却被当作成功
+# 注意：未启用 -u，脚本大量变量由 read/菜单赋值，贸然启用可能在交互流程中误触未定义变量而中断
+set -eo pipefail
 
 # 脚本元信息
 SCRIPT_URL="https://url.wuyang.skin/Docker"
@@ -454,6 +456,7 @@ remove_service_config() {
     rm -f "$CONF_DIR/${service}.conf"
 }
 
+# 构造 docker run 命令到全局数组 SERVICE_RUN_CMD，调用方用 "${SERVICE_RUN_CMD[@]}" 执行，避免 eval 拼接执行
 build_service_run_cmd() {
     local service=$1
     local image=$2
@@ -462,23 +465,13 @@ build_service_run_cmd() {
 
     case "$service" in
         npm)
-            printf 'docker run -d --name %q --restart=always -p 80:80 -p 81:81 -p 443:443 -v %q:/data -v %q:/etc/letsencrypt %q' \
-                "$container_name" \
-                "${data_dir}/data" \
-                "${data_dir}/letsencrypt" \
-                "$image"
+            SERVICE_RUN_CMD=(docker run -d --name "$container_name" --restart=always -p 80:80 -p 81:81 -p 443:443 -v "${data_dir}/data:/data" -v "${data_dir}/letsencrypt:/etc/letsencrypt" "$image")
             ;;
         portainer)
-            printf 'docker run -d --name %q --restart=always -p 9000:9000 -v %q:/data -v /var/run/docker.sock:/var/run/docker.sock %q' \
-                "$container_name" \
-                "$data_dir" \
-                "$image"
+            SERVICE_RUN_CMD=(docker run -d --name "$container_name" --restart=always -p 9000:9000 -v "$data_dir:/data" -v /var/run/docker.sock:/var/run/docker.sock "$image")
             ;;
         lucky)
-            printf 'docker run -d --name %q --network host --restart=always -v %q:/app/conf -v /var/run/docker.sock:/var/run/docker.sock %q' \
-                "$container_name" \
-                "$data_dir" \
-                "$image"
+            SERVICE_RUN_CMD=(docker run -d --name "$container_name" --network host --restart=always -v "$data_dir:/app/conf" -v /var/run/docker.sock:/var/run/docker.sock "$image")
             ;;
         *)
             return 1
@@ -519,9 +512,11 @@ install_service() {
         echo "✅ 已删除旧容器"
     fi
 
-    local run_cmd
-    run_cmd=$(build_service_run_cmd "$service" "$image" "$container_name" "$data_dir")
-    eval "$run_cmd" || echo "⚠️ $display_name 启动失败，请检查端口或镜像"
+    if ! build_service_run_cmd "$service" "$image" "$container_name" "$data_dir"; then
+        echo "⚠️ 未知的服务类型: $service"
+        return 1
+    fi
+    "${SERVICE_RUN_CMD[@]}" || echo "⚠️ $display_name 启动失败，请检查端口或镜像"
 
     local extra_params
     case "$service" in
@@ -660,9 +655,11 @@ update_docker_service() {
     }
 
     echo "🚀 重新创建容器（名称: $default_name）..."
-    local run_cmd
-    run_cmd=$(build_service_run_cmd "$service" "$IMAGE" "$default_name" "$DATA_DIR")
-    eval "$run_cmd" || {
+    if ! build_service_run_cmd "$service" "$IMAGE" "$default_name" "$DATA_DIR"; then
+        echo "⚠️ 未知的服务类型: $service"
+        return 1
+    fi
+    "${SERVICE_RUN_CMD[@]}" || {
         echo "⚠️ 重建容器失败"
         return 1
     }
@@ -983,6 +980,16 @@ add_user_to_docker_group() {
     fi
 }
 
+# 启用并启动 docker 服务（各发行版安装流程共用）
+enable_docker_service() {
+    systemctl enable --now docker >/dev/null 2>&1 || true
+}
+
+# 删除 Docker 数据目录（卸载流程各发行版分支共用）
+remove_docker_data_dirs() {
+    rm -rf /var/lib/docker /var/lib/containerd
+}
+
 # Docker 安装/更新（APT 系列）
 docker_apt_operation() {
     local op="$1"
@@ -1233,7 +1240,7 @@ docker_other_operation() {
             else
                 pacman -Syu --noconfirm
             fi
-            systemctl enable --now docker >/dev/null 2>&1 || true
+            enable_docker_service
             echo "🧹 自动清理不需要的依赖包..."
             local orphan_pkgs
             orphan_pkgs=$(pacman -Qdtq 2>/dev/null || true)
@@ -1250,7 +1257,7 @@ docker_other_operation() {
             else
                 zypper update -y
             fi
-            systemctl enable --now docker >/dev/null 2>&1 || true
+            enable_docker_service
             echo "🧹 自动清理不需要的依赖包..."
             zypper -n rm -u 2>/dev/null || true
             echo "✅ 操作完成"
@@ -1370,7 +1377,7 @@ echo "=============================="
         dpkg -l 2>/dev/null | awk '/^rc/ {print $2}' | xargs -r apt purge -y >/dev/null 2>&1 || true
 
         if docker_apt_operation "install"; then
-            systemctl enable --now docker >/dev/null 2>&1 || true
+            enable_docker_service
             add_user_to_docker_group
             echo "✅ 安装完成"
             return 0
@@ -1413,7 +1420,7 @@ echo "=============================="
         fi
 
         if docker_yum_operation "install"; then
-            systemctl enable --now docker >/dev/null 2>&1 || true
+            enable_docker_service
             add_user_to_docker_group
             echo "✅ 安装完成"
             return 0
@@ -2095,7 +2102,8 @@ update_selected_containers() {
             fi
 
             docker rm -f "$name" >/dev/null 2>&1
-            if eval "$run_cmd" >/dev/null 2>&1; then
+            # run_cmd 由 runlike 根据容器自身配置生成，必须经 shell 解析；执行前先校验它确实是一条 docker run 命令
+            if [[ "$run_cmd" =~ ^[[:space:]]*docker[[:space:]]+run[[:space:]] ]] && eval "$run_cmd" >/dev/null 2>&1; then
                 echo "   ✅ 已重建 $name"
 
                 if [ -n "$old_id" ]; then
@@ -2663,7 +2671,7 @@ uninstall_docker() {
             rm -f /etc/apt/sources.list.d/docker.list
             rm -f /etc/apt/keyrings/docker.gpg
             rm -f /etc/apt/keyrings/docker.asc
-            rm -rf /var/lib/docker /var/lib/containerd
+            remove_docker_data_dirs
             apt autoremove -y || true
             ;;
         centos|rocky|fedora|rhel)
@@ -2674,23 +2682,23 @@ uninstall_docker() {
             fi
             rm -f /etc/yum.repos.d/docker-ce.repo
             rm -f /etc/pki/rpm-gpg/RPM-GPG-KEY-docker-ce-*
-            rm -rf /var/lib/docker /var/lib/containerd
+            remove_docker_data_dirs
             ;;
         arch)
             pacman -Rns --noconfirm docker docker-compose || true
             sed -i '/docker/d' /etc/pacman.conf 2>/dev/null || true
-            rm -rf /var/lib/docker /var/lib/containerd
+            remove_docker_data_dirs
             ;;
         suse)
             zypper remove -y docker docker-compose || true
             zypper removerepo docker 2>/dev/null || true
             rm -f /etc/zypp/repos.d/docker-ce.repo
-            rm -rf /var/lib/docker /var/lib/containerd
+            remove_docker_data_dirs
             ;;
         alpine)
             apk del docker docker-compose || true
             sed -i '/docker/d' /etc/apk/repositories 2>/dev/null || true
-            rm -rf /var/lib/docker /var/lib/containerd
+            remove_docker_data_dirs
             ;;
         *)
             echo "⚠️ 不支持的系统，无法自动清理全部残留"
@@ -4008,7 +4016,8 @@ open_ports() {
     docker stop "$backup_name" >/dev/null 2>&1 || true
 
     echo "🚀 使用新端口启动容器..."
-    if eval "$new_cmd" && docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null | grep -q '^true$'; then
+    # new_cmd 由 runlike 输出经 awk 改写端口后得到，必须经 shell 解析；执行前先校验它确实是一条 docker run 命令
+    if [[ "$new_cmd" =~ ^[[:space:]]*docker[[:space:]]+run[[:space:]] ]] && eval "$new_cmd" && docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null | grep -q '^true$'; then
         sleep 1
         echo "✅ 容器已重建，端口映射修改完成"
         echo ""
@@ -4983,7 +4992,7 @@ container_network_menu() {
             1)
                 echo "📋 容器 IP 地址列表:"
                 echo "---------------------------------------------------"
-                docker ps -q | while read cid; do
+                docker ps -q | while IFS= read -r cid; do
                     name=$(docker inspect -f '{{.Name}}' "$cid" | sed 's/^\///')
                     ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$cid")
                     echo "$name : ${ip:-未连接}"
@@ -6038,7 +6047,7 @@ if command -v last &>/dev/null; then
 elif command -v journalctl &>/dev/null; then
     logs=$(journalctl -u ssh --no-pager -n 50 2>/dev/null | grep "Accepted" | tail -n 3 | tac)
     if [ -n "$logs" ]; then
-        echo "$logs" | while read line; do
+        echo "$logs" | while IFS= read -r line; do
             month_raw=$(echo "$line" | awk '{print $1}')
             day=$(echo "$line" | awk '{print $2}')
             time=$(echo "$line" | awk '{print $3}')
