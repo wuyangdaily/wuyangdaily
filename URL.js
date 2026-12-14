@@ -448,10 +448,13 @@ function truncateForMetadata(url) {
   return { preview, full: false };
 }
 
-function makeMetadata({ createdAt, expiresAt, pwSalt, pwHash, pwPlain, url }) {
+function makeMetadata({ createdAt, expiresAt, pwSalt, pwHash, pwPlain, url, maxVisits, autoDelete, deadStatus, deadAt }) {
   const { preview, full } = truncateForMetadata(url);
   const meta = { createdAt: createdAt || 0, url: preview, urlFull: full };
   if (expiresAt) meta.expiresAt = expiresAt;
+  if (maxVisits) meta.maxVisits = maxVisits;
+  if (autoDelete) meta.autoDelete = 1;
+  if (deadStatus) { meta.deadStatus = deadStatus; meta.deadAt = deadAt || Date.now(); }
   if (pwSalt && pwHash) {
     meta.pwSalt = pwSalt; meta.pwHash = pwHash;
     if (pwPlain) meta.pwPlain = pwPlain; // 后台列表显示用（仅管理员可见）
@@ -471,6 +474,10 @@ function readMetaFields(meta) {
     pwPlain: typeof m.pwPlain === "string" ? m.pwPlain : "",
     urlPreview: typeof m.url === "string" ? m.url : "",
     urlFull: m.urlFull === true,
+    maxVisits: Math.floor(num(m.maxVisits)),
+    autoDelete: m.autoDelete === 1 || m.autoDelete === true,
+    deadStatus: Math.floor(num(m.deadStatus)),
+    deadAt: num(m.deadAt),
   };
 }
 
@@ -498,7 +505,7 @@ async function removeHashIndex(env, longUrl, key) {
     try {
       const index = await buildAdminIndex(env);
       for (const it of index) {
-        if (it.name === key || it.hasPassword || it.expiresAt) continue;
+        if (it.name === key || it.hasPassword || it.expiresAt || it.maxVisits || it.autoDelete) continue;
         if (it.urlFull && it.urlPreview === candidate) { successor = it.name; break; }
         if (!it.urlFull && it.urlPreview && candidate.startsWith(it.urlPreview)) {
           if ((await env.LINKS.get(it.name)) === candidate) { successor = it.name; break; }
@@ -1082,6 +1089,10 @@ const htmlAdmin = `<!DOCTYPE html>
       .time-main { font-size:12px; white-space:nowrap; }
       .time-expire { color:#dc2626; }
       .badge-expired { background:rgba(239,68,68,.14); color:#dc2626; border-color:rgba(239,68,68,.4); }
+      .badge-dead { background:rgba(239,68,68,.14); color:#dc2626; border-color:rgba(239,68,68,.4); }
+      .badge-auto { background:rgba(100,116,139,.14); color:var(--text-sub); border-color:rgba(100,116,139,.4); }
+      td.check-cell, th.check-cell { text-align:center; }
+      .row-check, #checkAll { width:18px; height:18px; cursor:pointer; }
       .badge-lock { background:rgba(245,158,11,.16); color:#b45309; border-color:rgba(245,158,11,.45); overflow-wrap:anywhere; }
       td.clicks { text-align:center; white-space:nowrap; }
       html, body { overflow-x: hidden; }
@@ -1142,7 +1153,12 @@ const htmlAdmin = `<!DOCTYPE html>
           </div>
           <span class="badge">ADMIN PANEL</span>
         </div>
-        <div style="margin-top: 16px; display: flex; gap: 10px; justify-content: flex-end;">
+        <div style="margin-top: 16px; display: flex; gap: 10px; justify-content: flex-end; flex-wrap: wrap;">
+          <button class="btn btn-ghost" onclick="exportLinks()">导出</button>
+          <button class="btn btn-ghost" onclick="document.getElementById('importFile').click()">导入</button>
+          <input type="file" id="importFile" accept="application/json,.json" style="display:none;" onchange="importLinks(this)" />
+          <button class="btn btn-ghost" id="checkBtn" onclick="checkLinks()">检测死链</button>
+          <button class="btn btn-red" id="batchDelBtn" onclick="batchDelete()" disabled>批量删除</button>
           <button class="btn btn-ghost" onclick="reload()">刷新数据</button>
           <button class="btn btn-ghost" onclick="logout()">退出登录</button>
         </div>
@@ -1202,8 +1218,15 @@ const htmlAdmin = `<!DOCTYPE html>
           <option value="30">从现在起 30 天</option>
           <option value="90">从现在起 90 天</option>
           <option value="365">从现在起 1 年</option>
+          <option value="custom">自定义到期时间</option>
         </select>
+        <input type="datetime-local" id="editExpiryCustom" style="display:none; margin-top:8px;" />
         <div class="hint" id="editExpiryHint"></div>
+      </div>
+      <div class="modal-field">
+        <label>最大访问次数（留空不限）</label>
+        <input type="number" id="editMaxVisits" min="1" max="1000000" placeholder="不限" />
+        <label class="check-row" style="margin-top:8px;"><input type="checkbox" id="editAutoDelete" /> 过期自动删除</label>
       </div>
       <div class="modal-field">
         <label>访问密码</label>
@@ -1242,7 +1265,7 @@ const htmlAdmin = `<!DOCTYPE html>
     var itemsByName = {};
     var qrCurrent = { name: "", svg: "" };
 
-    var state = { page: 1, size: 10, sort: "name", q: "", total: 0, totalPages: 1, loading: false, pendingPage: null, gone: {} };
+    var state = { page: 1, size: 10, sort: "name", q: "", total: 0, totalPages: 1, loading: false, pendingPage: null, gone: {}, selected: {} };
     try {
       var savedGone = JSON.parse(localStorage.getItem("url_admin_gone") || "{}");
       var nowG = Date.now();
@@ -1284,7 +1307,8 @@ const htmlAdmin = `<!DOCTYPE html>
       itemsByName = {};
       var now = Date.now();
       var html = "<table><thead><tr>"
-        + '<th style="width:15%">后缀</th><th>原始链接</th>'
+        + '<th class="check-cell" style="width:4%"><input type="checkbox" id="checkAll" onchange="toggleCheckAll(this)" /></th>'
+        + '<th style="width:14%">后缀</th><th>原始链接</th>'
         + '<th style="width:8%">点击</th><th style="width:19%">创建时间</th><th style="width:15%">操作</th>'
         + "</tr></thead><tbody>";
       items.forEach(function (item) {
@@ -1298,6 +1322,8 @@ const htmlAdmin = `<!DOCTYPE html>
             + (item.password ? escapeHtml(item.password) : "旧链接") + "</span>";
         }
         if (expired) suffixCell += ' <span class="badge badge-expired">已过期</span>';
+        if (item.deadStatus) suffixCell += ' <span class="badge badge-dead" title="死链检测：' + escapeHtml(formatTime(item.deadAt)) + '">死链 ' + (item.deadStatus >= 599 ? "无响应" : item.deadStatus) + "</span>";
+        if (item.autoDelete) suffixCell += ' <span class="badge badge-auto">过期自动删除</span>';
         var urlCell = item.missing
           ? '<span style="color: var(--text-muted);">（读取不到，可能刚创建或已被删除）</span>'
           : (url ? '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + url + "</a>" : '<span style="color: var(--text-muted);">（空）</span>');
@@ -1306,9 +1332,12 @@ const htmlAdmin = `<!DOCTYPE html>
           timeCell += '<span class="sub-text time-expire">' + escapeHtml(formatTime(item.expiresAt)) + "</span>";
         }
         html += "<tr>"
+          + '<td data-label="选择" class="check-cell"><input type="checkbox" class="row-check" value="' + name + '"'
+          + (state.selected[item.name] ? " checked" : "") + ' onchange="onRowCheck(this)" /></td>'
           + '<td data-label="后缀">' + suffixCell + "</td>"
           + '<td data-label="原始链接">' + urlCell + "</td>"
-          + '<td data-label="点击" class="clicks">' + (Number(item.clicks) || 0) + "</td>"
+          + '<td data-label="点击" class="clicks">' + (Number(item.clicks) || 0)
+          + (item.maxVisits ? " / " + item.maxVisits : "") + "</td>"
           + '<td data-label="创建时间">' + timeCell + "</td>"
           + '<td data-label="操作"><div class="action-group">'
           + '<button class="btn btn-ghost btn-sm" data-act="edit" data-name="' + name + '">编辑</button>'
@@ -1319,6 +1348,128 @@ const htmlAdmin = `<!DOCTYPE html>
       html += "</tbody></table>";
       document.getElementById("linkContent").innerHTML = html;
       setPagerInfo();
+      updateBatchBtn();
+    }
+
+    function updateBatchBtn() {
+      var n = Object.keys(state.selected).length;
+      var btn = document.getElementById("batchDelBtn");
+      if (btn) { btn.disabled = !n; btn.textContent = n ? "批量删除 (" + n + ")" : "批量删除"; }
+      var all = document.getElementById("checkAll");
+      if (all) {
+        var boxes = document.querySelectorAll(".row-check");
+        all.checked = boxes.length > 0 && Array.from(boxes).every(function (b) { return b.checked; });
+      }
+    }
+    function onRowCheck(box) {
+      if (box.checked) state.selected[box.value] = 1;
+      else delete state.selected[box.value];
+      updateBatchBtn();
+    }
+    function toggleCheckAll(box) {
+      document.querySelectorAll(".row-check").forEach(function (b) {
+        b.checked = box.checked;
+        if (box.checked) state.selected[b.value] = 1;
+        else delete state.selected[b.value];
+      });
+      updateBatchBtn();
+    }
+    async function batchDelete() {
+      var keys = Object.keys(state.selected);
+      if (!keys.length) return;
+      if (!confirm("确定删除选中的 " + keys.length + " 条短链接吗？")) return;
+      var btn = document.getElementById("batchDelBtn");
+      btn.disabled = true; btn.textContent = "删除中...";
+      try {
+        var res = await fetch(apiBase + "/batch-delete", {
+          method: "POST", credentials: "same-origin", cache: "no-store",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ keys: keys })
+        });
+        noteSessionResponse(res);
+        if (res.status === 401) { sessionExpired(); return; }
+        var data = await res.json().catch(function () { return {}; });
+        if (!res.ok) { alert("批量删除失败：" + (data.error || "未知错误")); return; }
+        keys.forEach(function (k) { markGone(k); });
+        state.selected = {};
+        loadPage(state.page);
+      } catch (e) {
+        alert("请求失败");
+      } finally { updateBatchBtn(); }
+    }
+    async function exportLinks() {
+      try {
+        var res = await fetch(apiBase + "/export", { credentials: "same-origin", cache: "no-store" });
+        noteSessionResponse(res);
+        if (res.status === 401) { sessionExpired(); return; }
+        if (!res.ok) { alert("导出失败"); return; }
+        var data = await res.json();
+        var blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+        var a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        var d = new Date();
+        a.download = "url-links-" + d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) + ".json";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
+      } catch (e) { alert("导出失败"); }
+    }
+    async function importLinks(input) {
+      var file = input.files && input.files[0];
+      input.value = "";
+      if (!file) return;
+      var text;
+      try { text = await file.text(); } catch (e) { alert("读取文件失败"); return; }
+      var data;
+      try { data = JSON.parse(text); } catch (e) { alert("文件不是有效的 JSON"); return; }
+      if (!data || !Array.isArray(data.links)) { alert("导入文件格式不正确"); return; }
+      if (!confirm("导入 " + data.links.length + " 条链接？已存在的后缀会跳过。")) return;
+      try {
+        var res = await fetch(apiBase + "/import", {
+          method: "POST", credentials: "same-origin", cache: "no-store",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(data)
+        });
+        noteSessionResponse(res);
+        if (res.status === 401) { sessionExpired(); return; }
+        var out = await res.json().catch(function () { return {}; });
+        if (!res.ok) { alert("导入失败：" + (out.error || "未知错误")); return; }
+        alert("导入完成：成功 " + out.imported + " 条，跳过 " + out.skipped + " 条");
+        loadPage(1);
+      } catch (e) { alert("导入失败"); }
+    }
+    async function checkLinks() {
+      var selected = Object.keys(state.selected);
+      var keys = selected.length ? selected : Object.keys(itemsByName);
+      if (!keys.length) { alert("当前页没有链接"); return; }
+      var btn = document.getElementById("checkBtn");
+      btn.disabled = true; btn.textContent = "检测中...";
+      try {
+        var res = await fetch(apiBase + "/check-links", {
+          method: "POST", credentials: "same-origin", cache: "no-store",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ keys: keys })
+        });
+        noteSessionResponse(res);
+        if (res.status === 401) { sessionExpired(); return; }
+        var data = await res.json().catch(function () { return {}; });
+        if (!res.ok) { alert("检测失败：" + (data.error || "未知错误")); return; }
+        var dead = Object.keys(data.results).filter(function (k) {
+          var st = data.results[k]; return st === 0 || st >= 400;
+        });
+        alert(dead.length
+          ? "检测完成，" + dead.length + " 条死链：\\n" + dead.map(function (k) {
+              var st = data.results[k];
+              return "/" + k + "（" + (st === 0 ? "无响应" : st) + "）";
+            }).join("\\n")
+          : "检测完成，全部正常");
+        loadPage(state.page);
+      } catch (e) {
+        alert("检测失败");
+      } finally {
+        btn.disabled = false; btn.textContent = "检测死链";
+      }
     }
 
     function openEditModal(item) {
@@ -1326,6 +1477,10 @@ const htmlAdmin = `<!DOCTYPE html>
       document.getElementById("editKey").value = item.name;
       document.getElementById("editUrl").value = item.value || "";
       document.getElementById("editExpiry").value = "keep";
+      document.getElementById("editExpiryCustom").style.display = "none";
+      document.getElementById("editExpiryCustom").value = "";
+      document.getElementById("editMaxVisits").value = item.maxVisits ? item.maxVisits : "";
+      document.getElementById("editAutoDelete").checked = !!item.autoDelete;
       document.getElementById("editPassword").value = "";
       document.getElementById("editClearPassword").checked = false;
       document.getElementById("editExpiryHint").textContent = item.expiresAt
@@ -1431,7 +1586,17 @@ const htmlAdmin = `<!DOCTYPE html>
       var body = { newKey: newKey, newUrl: newUrl };
       if (expirySel === "keep") body.expiryAction = "keep";
       else if (expirySel === "never") body.expiryAction = "never";
+      else if (expirySel === "custom") {
+        var cv = document.getElementById("editExpiryCustom").value;
+        var ts = cv ? new Date(cv).getTime() : 0;
+        if (!ts || ts <= Date.now()) { alert("请选择一个未来的到期时间"); return; }
+        body.expiryAction = "custom"; body.expiresAt = ts;
+      }
       else { body.expiryAction = "days"; body.expiresInDays = Number(expirySel); }
+      var mvRaw = document.getElementById("editMaxVisits").value.trim();
+      body.maxVisits = mvRaw ? Number(mvRaw) : 0;
+      if (mvRaw && (!Number.isInteger(body.maxVisits) || body.maxVisits < 1)) { alert("最大访问次数需为正整数"); return; }
+      body.autoDelete = document.getElementById("editAutoDelete").checked;
       if (clearPassword) body.passwordAction = "clear";
       else if (newPassword) { body.passwordAction = "set"; body.newPassword = newPassword; }
       else body.passwordAction = "keep";
@@ -1628,6 +1793,9 @@ const htmlAdmin = `<!DOCTYPE html>
     });
     document.getElementById("loginForm").addEventListener("submit", attemptLogin);
     document.getElementById("saveEditBtn").addEventListener("click", saveEdit);
+    document.getElementById("editExpiry").addEventListener("change", function () {
+      document.getElementById("editExpiryCustom").style.display = this.value === "custom" ? "block" : "none";
+    });
     document.getElementById("qrDownloadBtn").addEventListener("click", downloadQr);
     document.getElementById("jumpInput").addEventListener("keydown", function (e) { if (e.key === "Enter") jumpPage(); });
 
@@ -2022,6 +2190,12 @@ const htmlIndexTemplate = `<!DOCTYPE html>
       background: transparent; border: 1px solid var(--input-border);
     }
     .captcha-error { font-size: 12px; color: #ef4444; margin-top: 4px; display: none; }
+    .pw-row { display:flex; gap:8px; }
+    .pw-row input { flex:1; min-width:0; }
+    .rand-btn { flex:none; padding:0 14px; border-radius:var(--radius-md); cursor:pointer; font-size:14px; font-weight:550; color:var(--text-main); background:transparent; border:1px solid var(--input-border); }
+    .check-row { display:flex; align-items:center; gap:8px; font-size:14px; color:var(--text-main); cursor:pointer; padding:11px 0; }
+    .check-row input { width:18px; height:18px; flex:none; }
+    input[type="datetime-local"], input[type="number"] { width:100%; padding:11px 12px; border-radius:var(--radius-md); border:1px solid var(--input-border); background:var(--input-bg); color:var(--text-main); outline:none; box-sizing:border-box; }
     /* 页面锁死不滚动（背景光晕层 inset:-80px 会撑宽页面）；内容超高时只在卡片内滚 */
     html, body { height: 100%; overflow: hidden; }
     .page { height: 100dvh; height: 100svh; min-height: 0; overflow: clip; }
@@ -2063,20 +2237,40 @@ const htmlIndexTemplate = `<!DOCTYPE html>
             </div>
             <div class="field">
               <label for="expiry">有效期</label>
-              <select id="expiry">
+              <select id="expiry" onchange="onExpiryChange()">
                 <option value="0">永久有效</option>
                 <option value="1">1 天</option>
                 <option value="7">7 天</option>
                 <option value="30">30 天</option>
                 <option value="90">90 天</option>
                 <option value="365">1 年</option>
+                <option value="custom">自定义到期</option>
               </select>
             </div>
           </div>
 
+          <div class="field" id="expiryCustomField" style="display:none;">
+            <label for="expiryCustom">到期时间</label>
+            <input type="datetime-local" id="expiryCustom" />
+          </div>
+
           <div class="field">
             <label for="pw">访问密码（可选）</label>
-            <input type="text" id="pw" placeholder="留空则任何人可打开" autocomplete="off" maxlength="128" />
+            <div class="pw-row">
+              <input type="text" id="pw" placeholder="留空则任何人可打开" autocomplete="off" maxlength="128" />
+              <button type="button" class="rand-btn" onclick="randomPassword()">随机</button>
+            </div>
+          </div>
+
+          <div class="inline-row">
+            <div class="field">
+              <label for="maxVisits">最大访问次数（可选）</label>
+              <input type="number" id="maxVisits" placeholder="留空不限" min="1" max="1000000" />
+            </div>
+            <div class="field">
+              <label>&nbsp;</label>
+              <label class="check-row"><input type="checkbox" id="autoDelete" /> 过期自动删除</label>
+            </div>
           </div>
 
           <div class="field">
@@ -2158,12 +2352,36 @@ const htmlIndexTemplate = `<!DOCTYPE html>
         + " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
     }
 
+    function onExpiryChange() {
+      var custom = document.getElementById("expiry").value === "custom";
+      document.getElementById("expiryCustomField").style.display = custom ? "block" : "none";
+    }
+    function randomPassword() {
+      var chars = "ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
+      var arr = new Uint32Array(12);
+      crypto.getRandomValues(arr);
+      var pw = "";
+      for (var i = 0; i < 12; i++) pw += chars[arr[i] % chars.length];
+      document.getElementById("pw").value = pw;
+    }
+
     async function onSubmit(ev) {
       ev.preventDefault();
       var u = document.getElementById("u").value.trim();
       var k = document.getElementById("k").value.trim();
       var pw = document.getElementById("pw").value;
-      var expiry = Number(document.getElementById("expiry").value) || 0;
+      var expirySel = document.getElementById("expiry").value;
+      var expiry = expirySel === "custom" ? 0 : (Number(expirySel) || 0);
+      var expiresAt = 0;
+      if (expirySel === "custom") {
+        var cv = document.getElementById("expiryCustom").value;
+        expiresAt = cv ? new Date(cv).getTime() : 0;
+        if (!expiresAt || expiresAt <= Date.now()) { alert("请选择一个未来的到期时间"); return; }
+      }
+      var maxVisitsRaw = document.getElementById("maxVisits").value.trim();
+      var maxVisits = maxVisitsRaw ? Number(maxVisitsRaw) : 0;
+      if (maxVisitsRaw && (!Number.isInteger(maxVisits) || maxVisits < 1)) { alert("最大访问次数需为正整数"); return; }
+      var autoDelete = document.getElementById("autoDelete").checked;
       var parsed;
       try { parsed = new URL(u); } catch (e) { alert("请输入以 http 或 https 开头的完整链接"); return; }
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") { alert("仅支持 http/https 链接"); return; }
@@ -2175,7 +2393,7 @@ const htmlIndexTemplate = `<!DOCTYPE html>
         var res = await fetch("/", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ url: u, key: k, password: pw, expiresInDays: expiry, cf_token: tk })
+          body: JSON.stringify({ url: u, key: k, password: pw, expiresInDays: expiry, expiresAt: expiresAt, maxVisits: maxVisits, autoDelete: autoDelete, cf_token: tk })
         });
         var d = await res.json().catch(function () { return {}; });
         if (!res.ok || !d.key) {
@@ -2199,7 +2417,9 @@ const htmlIndexTemplate = `<!DOCTYPE html>
         var metaEl = document.getElementById("resultMeta");
         metaEl.innerHTML = "";
         var metaText = document.createElement("span");
-        metaText.textContent = d.expiresAt ? "到期：" + formatTime(d.expiresAt) : "永久有效";
+        metaText.textContent = (d.expiresAt ? "到期：" + formatTime(d.expiresAt) : "永久有效")
+          + (d.maxVisits ? " · 最多访问 " + d.maxVisits + " 次" : "")
+          + (d.autoDelete ? " · 过期自动删除" : "");
         metaEl.appendChild(metaText);
         if (d.hasPassword && pw) {
           var pwBadge = document.createElement("span");
@@ -2213,6 +2433,10 @@ const htmlIndexTemplate = `<!DOCTYPE html>
         document.getElementById("k").value = "";
         document.getElementById("pw").value = "";
         document.getElementById("expiry").value = "0";
+        document.getElementById("expiryCustom").value = "";
+        document.getElementById("expiryCustomField").style.display = "none";
+        document.getElementById("maxVisits").value = "";
+        document.getElementById("autoDelete").checked = false;
         var qrBox = document.getElementById("qrBox");
         var dlBtn = document.getElementById("qrDownloadBtn");
         try {
@@ -2302,7 +2526,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.0.19";
+const WORKER_VERSION = "2.1.0";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
@@ -2330,6 +2554,18 @@ async function verifyTurnstile(cfg, request, token) {
   return null;
 }
 
+function parseMaxVisits(value) {
+  if (value === undefined || value === null || value === "") return 0;
+  const n = typeof value === "number" ? value : NaN;
+  if (!Number.isInteger(n) || n < 0 || n > 1000000) return null;
+  return n;
+}
+function parseExpiresAt(value) {
+  if (value === undefined || value === null || value === 0) return 0;
+  const n = typeof value === "number" ? value : NaN;
+  if (!Number.isFinite(n) || n <= Date.now() || n > Date.now() + 3650 * 86400000) return null;
+  return Math.floor(n);
+}
 function parseExpiryDays(value) {
   if (value === undefined || value === null) return 0;
   const n = typeof value === "number" ? value : NaN;
@@ -2365,7 +2601,12 @@ async function handleCreate(cfg, env, request) {
   if (linkPassword.length > 128) return jsonError("访问密码过长", 400);
   const expiresInDays = parseExpiryDays(req.expiresInDays);
   if (expiresInDays === null) return jsonError("有效期不正确", 400);
-  const expiresAt = expiresInDays > 0 ? Date.now() + expiresInDays * 86400000 : 0;
+  const customExpiresAt = parseExpiresAt(req.expiresAt);
+  if (customExpiresAt === null) return jsonError("到期时间不正确（需为未来时间）", 400);
+  const expiresAt = customExpiresAt || (expiresInDays > 0 ? Date.now() + expiresInDays * 86400000 : 0);
+  const maxVisits = parseMaxVisits(req.maxVisits);
+  if (maxVisits === null) return jsonError("最大访问次数不正确", 400);
+  const autoDelete = req.autoDelete === true;
 
   // 先过人机验证，再查后缀占用，避免无验证枚举已占用的后缀
   if (cfg.captchaEnabled) {
@@ -2378,13 +2619,13 @@ async function handleCreate(cfg, env, request) {
   }
 
   // 去重：无自定义后缀、无密码、无有效期时，同一长链接返回已有后缀（不重写、不重置创建时间）
-  if (!customKey && !linkPassword && !expiresAt) {
+  if (!customKey && !linkPassword && !expiresAt && !maxVisits && !autoDelete) {
     const hash = await sha512Hex(normalizedUrl);
     const existKey = await env.LINKS.get(hash);
     if (existKey && !reservedShortKey(existKey, cfg) && !cfg.suffixBlacklist.has(existKey.toLowerCase())) {
       const existing = await env.LINKS.getWithMetadata(existKey);
       const fields = readMetaFields(existing.metadata);
-      if (existing.value === normalizedUrl && !fields.hasPassword && !fields.expiresAt) {
+      if (existing.value === normalizedUrl && !fields.hasPassword && !fields.expiresAt && !fields.maxVisits && !fields.autoDelete) {
         return jsonResponse({ key: "/" + existKey, expiresAt: 0, hasPassword: false, deduplicated: true });
       }
     }
@@ -2408,14 +2649,14 @@ async function handleCreate(cfg, env, request) {
   const pw = linkPassword ? await hashLinkPassword(linkPassword) : {};
   const metadata = makeMetadata({
     createdAt: Date.now(), expiresAt, pwSalt: pw.pwSalt, pwHash: pw.pwHash,
-    pwPlain: linkPassword || "", url: normalizedUrl,
+    pwPlain: linkPassword || "", url: normalizedUrl, maxVisits, autoDelete,
   });
   // KV 无 CAS 且最终一致，不做 put 后回读校验（会误报冲突）；并发同后缀以最后写入为准
   await env.LINKS.put(key, normalizedUrl, { metadata });
   await writeHashIndex(env, normalizedUrl, key);
   __goneKeys.delete(key);
   invalidateAdminListCache();
-  return jsonResponse({ key: "/" + key, expiresAt, hasPassword: !!linkPassword });
+  return jsonResponse({ key: "/" + key, expiresAt, hasPassword: !!linkPassword, maxVisits, autoDelete });
 }
 
 async function handleAdminList(cfg, env, request, url) {
@@ -2428,6 +2669,14 @@ async function handleAdminList(cfg, env, request, url) {
 
   await flushClicks(env); // 让本 isolate 的点击数先落盘，后台数字更准
   let index = await getAdminIndexCached(env);
+  // 过期自动删除：列表时顺带清理
+  const expiredAuto = index.filter((it) => it.autoDelete && it.expiresAt && it.expiresAt <= Date.now());
+  if (expiredAuto.length) {
+    for (const it of expiredAuto) await deleteLinkCore(env, it.name);
+    const goneSet = new Set(expiredAuto.map((it) => it.name));
+    index = index.filter((it) => !goneSet.has(it.name));
+    invalidateAdminListCache();
+  }
   if (__goneKeys.size) {
     const nowTs = Date.now();
     for (const [k, ts] of __goneKeys) if (nowTs - ts > 120000) __goneKeys.delete(k);
@@ -2479,6 +2728,8 @@ async function handleAdminList(cfg, env, request, url) {
     return {
       name: it.name, value, missing, clicks,
       createdAt: it.createdAt, expiresAt: it.expiresAt, hasPassword: it.hasPassword,
+      maxVisits: it.maxVisits, autoDelete: it.autoDelete,
+      deadStatus: it.deadStatus, deadAt: it.deadAt,
       password: it.hasPassword && it.pwPlain ? it.pwPlain : null,
     };
   }));
@@ -2486,15 +2737,148 @@ async function handleAdminList(cfg, env, request, url) {
   return jsonResponse({ page, size, sort, q: qRaw, total, totalPages, links });
 }
 
-async function handleAdminDelete(cfg, env, request, keyDel) {
-  if (!KEY_PATTERN.test(keyDel)) return jsonError("Bad Request", 400);
+async function deleteLinkCore(env, keyDel) {
   const longUrl = await env.LINKS.get(keyDel);
   if (longUrl) await removeHashIndex(env, longUrl, keyDel);
   await env.LINKS.delete("SYS_STATS_" + keyDel);
   await env.LINKS.delete(keyDel);
   __goneKeys.set(keyDel, Date.now());
+  return longUrl !== null;
+}
+
+async function handleAdminDelete(cfg, env, request, keyDel) {
+  if (!KEY_PATTERN.test(keyDel)) return jsonError("Bad Request", 400);
+  const existed = await deleteLinkCore(env, keyDel);
   invalidateAdminListCache();
-  return jsonResponse({ success: true, existed: longUrl !== null });
+  return jsonResponse({ success: true, existed });
+}
+
+async function handleAdminBatchDelete(cfg, env, request) {
+  let body;
+  try { body = await readJsonBody(request); } catch (e) { return bodyErrorResponse(e); }
+  const keys = isPlainObject(body) && Array.isArray(body.keys) ? body.keys : null;
+  if (!keys || !keys.length || keys.length > 200) return jsonError("请选择要删除的链接", 400);
+  let deleted = 0;
+  for (const k of keys) {
+    if (typeof k !== "string" || !KEY_PATTERN.test(k)) continue;
+    if (await deleteLinkCore(env, k)) deleted++;
+  }
+  invalidateAdminListCache();
+  return jsonResponse({ success: true, deleted });
+}
+
+async function collectAllLinks(env) {
+  const index = await buildAdminIndex(env);
+  const out = [];
+  for (const it of index) {
+    const rec = await env.LINKS.getWithMetadata(it.name);
+    if (!rec.value) continue;
+    const f = readMetaFields(rec.metadata);
+    const clicks = parseInt((await env.LINKS.get("SYS_STATS_" + it.name)) || "0", 10) || 0;
+    out.push({
+      key: it.name, url: rec.value, password: f.pwPlain || "",
+      pwSalt: f.pwSalt, pwHash: f.pwHash,
+      createdAt: f.createdAt, expiresAt: f.expiresAt,
+      maxVisits: f.maxVisits, autoDelete: f.autoDelete, clicks,
+    });
+  }
+  out.sort((a, b) => a.key.localeCompare(b.key));
+  return out;
+}
+
+async function handleAdminExport(cfg, env) {
+  await flushClicks(env);
+  const links = await collectAllLinks(env);
+  return jsonResponse({ app: "url-shortlink", version: WORKER_VERSION, exportedAt: Date.now(), links });
+}
+
+async function handleAdminImport(cfg, env, request) {
+  let body;
+  try { body = await readJsonBody(request, 2 * 1024 * 1024); } catch (e) { return bodyErrorResponse(e); }
+  const links = isPlainObject(body) && Array.isArray(body.links) ? body.links : null;
+  if (!links || links.length > 1000) return jsonError("导入文件格式不正确", 400);
+  const requestHost = new URL(request.url).hostname;
+  let imported = 0, skipped = 0;
+  for (const item of links) {
+    if (!isPlainObject(item) || typeof item.key !== "string" || typeof item.url !== "string") { skipped++; continue; }
+    const key = item.key.trim().replace(/^\/+|\/+$/g, "");
+    if (validateCustomKey(key, cfg)) { skipped++; continue; }
+    const target = validateTargetUrl(item.url, cfg, requestHost);
+    if (target.error) { skipped++; continue; }
+    if ((await env.LINKS.get(key)) !== null) { skipped++; continue; }
+    let pwSalt = "", pwHash = "", pwPlain = "";
+    if (typeof item.pwSalt === "string" && typeof item.pwHash === "string" && item.pwSalt && item.pwHash) {
+      pwSalt = item.pwSalt; pwHash = item.pwHash;
+      pwPlain = typeof item.password === "string" ? item.password.slice(0, 128) : "";
+    } else if (typeof item.password === "string" && item.password) {
+      ({ pwSalt, pwHash } = await hashLinkPassword(item.password.slice(0, 128)));
+      pwPlain = item.password.slice(0, 128);
+    }
+    const metadata = makeMetadata({
+      createdAt: Number(item.createdAt) > 0 ? Number(item.createdAt) : Date.now(),
+      expiresAt: Number(item.expiresAt) > 0 ? Number(item.expiresAt) : 0,
+      pwSalt, pwHash, pwPlain, url: target.normalized,
+      maxVisits: parseMaxVisits(item.maxVisits) || 0,
+      autoDelete: item.autoDelete === true,
+    });
+    await env.LINKS.put(key, target.normalized, { metadata });
+    await writeHashIndex(env, target.normalized, key);
+    const clicks = Math.floor(Number(item.clicks));
+    if (Number.isFinite(clicks) && clicks > 0) await env.LINKS.put("SYS_STATS_" + key, String(clicks));
+    __goneKeys.delete(key);
+    imported++;
+  }
+  invalidateAdminListCache();
+  return jsonResponse({ success: true, imported, skipped });
+}
+
+async function handleAdminCheckLinks(cfg, env, request) {
+  let body;
+  try { body = await readJsonBody(request); } catch (e) { return bodyErrorResponse(e); }
+  const keys = isPlainObject(body) && Array.isArray(body.keys) ? body.keys.slice(0, 100) : null;
+  if (!keys || !keys.length) return jsonError("没有要检测的链接", 400);
+  const results = {};
+  let ptr = 0;
+  async function worker() {
+    while (ptr < keys.length) {
+      const key = keys[ptr++];
+      if (typeof key !== "string" || !KEY_PATTERN.test(key)) continue;
+      const rec = await env.LINKS.getWithMetadata(key);
+      if (!rec.value) { results[key] = 0; continue; }
+      let status = 0;
+      try {
+        const u = new URL(rec.value);
+        if ((u.protocol !== "http:" && u.protocol !== "https:") || (!cfg.allowPrivateTargets && isPrivateHost(u.hostname))) {
+          status = -1;
+        } else {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 6000);
+          try {
+            let resp = await fetch(rec.value, { method: "HEAD", redirect: "follow", signal: ctrl.signal,
+              headers: { "User-Agent": "Mozilla/5.0 (compatible; URLShortlinkChecker/1.0)" } });
+            if (resp.status === 405 || resp.status === 501) {
+              resp = await fetch(rec.value, { method: "GET", redirect: "follow", signal: ctrl.signal,
+                headers: { "User-Agent": "Mozilla/5.0 (compatible; URLShortlinkChecker/1.0)", "Range": "bytes=0-0" } });
+            }
+            status = resp.status;
+            try { await resp.body?.cancel(); } catch {}
+          } finally { clearTimeout(timer); }
+        }
+      } catch { status = 0; }
+      results[key] = status;
+      const f = readMetaFields(rec.metadata);
+      const dead = status === 0 || status >= 400;
+      const metadata = makeMetadata({
+        createdAt: f.createdAt, expiresAt: f.expiresAt, pwSalt: f.pwSalt, pwHash: f.pwHash,
+        pwPlain: f.pwPlain, url: rec.value, maxVisits: f.maxVisits, autoDelete: f.autoDelete,
+        deadStatus: dead ? (status || 599) : 0, deadAt: Date.now(),
+      });
+      try { await env.LINKS.put(key, rec.value, { metadata }); } catch {}
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(8, keys.length) }, () => worker()));
+  invalidateAdminListCache();
+  return jsonResponse({ success: true, results });
 }
 
 async function handleAdminEdit(cfg, env, request, oldKey) {
@@ -2516,12 +2900,19 @@ async function handleAdminEdit(cfg, env, request, oldKey) {
     return jsonError("访问密码不能为空且最长 128 位", 400);
   }
   const expiryAction = body.expiryAction === undefined ? "keep" : body.expiryAction;
-  if (!["keep", "never", "days"].includes(expiryAction)) return jsonError("有效期操作不正确", 400);
+  if (!["keep", "never", "days", "custom"].includes(expiryAction)) return jsonError("有效期操作不正确", 400);
   let expiresInDays = 0;
   if (expiryAction === "days") {
     expiresInDays = parseExpiryDays(body.expiresInDays);
     if (!expiresInDays) return jsonError("有效期不正确", 400);
   }
+  let customExpiresAt = 0;
+  if (expiryAction === "custom") {
+    customExpiresAt = parseExpiresAt(body.expiresAt);
+    if (!customExpiresAt) return jsonError("到期时间不正确（需为未来时间）", 400);
+  }
+  const editMaxVisits = body.maxVisits === undefined ? undefined : parseMaxVisits(body.maxVisits);
+  if (editMaxVisits === null) return jsonError("最大访问次数不正确", 400);
 
   const requestHost = new URL(request.url).hostname;
   const target = validateTargetUrl(body.newUrl, cfg, requestHost);
@@ -2548,10 +2939,16 @@ async function handleAdminEdit(cfg, env, request, oldKey) {
   let expiresAt = oldFields.expiresAt;
   if (expiryAction === "never") expiresAt = 0;
   if (expiryAction === "days") expiresAt = Date.now() + expiresInDays * 86400000;
+  if (expiryAction === "custom") expiresAt = customExpiresAt;
+  const maxVisits = editMaxVisits === undefined ? oldFields.maxVisits : editMaxVisits;
+  const autoDelete = body.autoDelete === undefined ? oldFields.autoDelete : body.autoDelete === true;
+  const urlChanged = normalizedUrl !== old.value;
 
   await removeHashIndex(env, old.value, oldKey);
   const metadata = makeMetadata({
     createdAt: oldFields.createdAt, expiresAt, pwSalt, pwHash, pwPlain, url: normalizedUrl,
+    maxVisits, autoDelete,
+    deadStatus: urlChanged ? 0 : oldFields.deadStatus, deadAt: oldFields.deadAt,
   });
   await env.LINKS.put(newKey, normalizedUrl, { metadata });
   await writeHashIndex(env, normalizedUrl, newKey);
@@ -2595,6 +2992,48 @@ ${errorHtml}
   return relaxed;
 }
 
+const UNLOCK_TTL_MS = 7 * 86400000;
+async function makeUnlockCookie(cfg, key, fields) {
+  const exp = Math.min(Date.now() + UNLOCK_TTL_MS, fields.expiresAt || Infinity);
+  const payload = "v1." + exp;
+  const sig = base64UrlEncode(await hmacSha256(cfg.sessionSecret, "unlock:" + key + ":" + fields.pwHash + ":" + payload));
+  const maxAge = Math.max(60, Math.floor((exp - Date.now()) / 1000));
+  return "unlock_" + key + "=" + payload + "." + sig + "; Max-Age=" + maxAge
+    + "; Path=/" + key + "; Secure; HttpOnly; SameSite=Lax";
+}
+async function hasUnlockCookie(cfg, request, key, fields) {
+  const token = getCookie(request, "unlock_" + key);
+  if (!token || !cfg.sessionSecret) return false;
+  const parts = token.split(".");
+  if (parts.length !== 3 || parts[0] !== "v1") return false;
+  const exp = Number(parts[1]);
+  if (!Number.isFinite(exp) || exp <= Date.now()) return false;
+  try {
+    const expected = await hmacSha256(cfg.sessionSecret, "unlock:" + key + ":" + fields.pwHash + ":v1." + parts[1]);
+    return timingSafeEqual(expected, base64UrlDecode(parts[2]));
+  } catch { return false; }
+}
+
+// 返回 false 表示已达最大访问次数（不计数、不跳转）
+async function consumeVisit(env, ctx, key, fields) {
+  if (!fields.maxVisits) { recordClick(env, ctx, key); return true; }
+  const cur = (parseInt((await env.LINKS.get("SYS_STATS_" + key)) || "0", 10) || 0)
+    + (__pendingClicks.get(key) || 0);
+  if (cur >= fields.maxVisits) return false;
+  const pending = __pendingClicks.get(key) || 0;
+  if (pending) { __pendingClicks.delete(key); __pendingClickTotal -= pending; }
+  try { await env.LINKS.put("SYS_STATS_" + key, String(cur + 1)); } catch {}
+  try {
+    if (env.CLICKS && typeof env.CLICKS.writeDataPoint === "function") {
+      env.CLICKS.writeDataPoint({ blobs: [key], doubles: [1], indexes: [key] });
+    }
+  } catch {}
+  return true;
+}
+function maxVisitsPage() {
+  return htmlMessagePage("访问次数已达上限", `<p>这个短链接的访问次数已达上限。</p><a class="btn" href="/">回到首页</a>`, 410);
+}
+
 async function handleRedirect(cfg, env, ctx, request, url, key) {
   if (cfg.suffixBlacklist.has(key.toLowerCase())) {
     return htmlMessagePage("链接已封禁", `<p>这个后缀已被封禁。</p><a class="btn" href="/">回到首页</a>`, 410);
@@ -2608,14 +3047,25 @@ async function handleRedirect(cfg, env, ctx, request, url, key) {
   }
   const fields = readMetaFields(record.metadata);
   if (fields.expiresAt && fields.expiresAt <= Date.now()) {
+    if (fields.autoDelete) {
+      await deleteLinkCore(env, key);
+      invalidateAdminListCache();
+      return htmlMessagePage("链接已过期", `<p>这个短链接已过期并已自动删除。</p><a class="btn" href="/">回到首页</a>`, 410);
+    }
     return htmlMessagePage("链接已过期", `<p>这个短链接已过期。</p><a class="btn" href="/">回到首页</a>`, 410);
   }
 
   if (fields.hasPassword) {
-    if (request.method === "HEAD") {
-      return new Response(null, { status: 401, headers: { ...SECURITY_HEADERS, "cache-control": "no-store" } });
-    }
-    if (request.method === "GET") {
+    if (request.method === "GET" || request.method === "HEAD") {
+      if (await hasUnlockCookie(cfg, request, key, fields)) {
+        const resp = mergeQueryAndRedirect(record.value, url);
+        if (!resp) return htmlMessagePage("链接无效", `<p>这个短链接指向的地址无效。</p><a class="btn" href="/">回到首页</a>`, 502);
+        if (request.method === "GET" && !(await consumeVisit(env, ctx, key, fields))) return maxVisitsPage();
+        return resp;
+      }
+      if (request.method === "HEAD") {
+        return new Response(null, { status: 401, headers: { ...SECURITY_HEADERS, "cache-control": "no-store" } });
+      }
       return passwordPage(url.pathname + url.search, "");
     }
     // POST：校验访问密码
@@ -2634,17 +3084,20 @@ async function handleRedirect(cfg, env, ctx, request, url, key) {
       return passwordPage(url.pathname + url.search, "密码不正确");
     }
     clearRateLimit(rateKey);
-    recordClick(env, ctx, key);
-    return mergeQueryAndRedirect(record.value, url)
-      || htmlMessagePage("链接无效", `<p>这个短链接指向的地址无效。</p><a class="btn" href="/">回到首页</a>`, 502);
+    const resp = mergeQueryAndRedirect(record.value, url);
+    if (!resp) return htmlMessagePage("链接无效", `<p>这个短链接指向的地址无效。</p><a class="btn" href="/">回到首页</a>`, 502);
+    if (!(await consumeVisit(env, ctx, key, fields))) return maxVisitsPage();
+    resp.headers.set("Set-Cookie", await makeUnlockCookie(cfg, key, fields));
+    return resp;
   }
 
   if (request.method === "POST") {
     return jsonError("Method Not Allowed", 405, { "Allow": "GET, HEAD" });
   }
-  if (request.method === "GET") recordClick(env, ctx, key);
-  return mergeQueryAndRedirect(record.value, url)
-    || htmlMessagePage("链接无效", `<p>这个短链接指向的地址无效。</p><a class="btn" href="/">回到首页</a>`, 502);
+  const resp = mergeQueryAndRedirect(record.value, url);
+  if (!resp) return htmlMessagePage("链接无效", `<p>这个短链接指向的地址无效。</p><a class="btn" href="/">回到首页</a>`, 502);
+  if (request.method === "GET" && !(await consumeVisit(env, ctx, key, fields))) return maxVisitsPage();
+  return resp;
 }
 
 // ==================== 路由 ====================
@@ -2793,6 +3246,21 @@ Disallow: /
       return withRenewedSession(cfg, session, await handleAdminList(cfg, env, request, url));
     }
 
+    if (action === "export") {
+      if (request.method !== "GET") return jsonError("Method Not Allowed", 405, { "Allow": "GET" });
+      return withRenewedSession(cfg, session, await handleAdminExport(cfg, env));
+    }
+
+    if (action === "import" || action === "batch-delete" || action === "check-links") {
+      if (request.method !== "POST") return jsonError("Method Not Allowed", 405, { "Allow": "POST" });
+      if (!sameOrigin(request)) return jsonError("Forbidden", 403);
+      const limit = consumeRateLimit("mutation:" + getClientIp(request), ADMIN_MUTATION_WINDOW_MS, ADMIN_MUTATION_MAX_REQUESTS);
+      if (!limit.allowed) return jsonError("请求过于频繁", 429, { "Retry-After": String(limit.retryAfter) });
+      const handler = action === "import" ? handleAdminImport
+        : action === "batch-delete" ? handleAdminBatchDelete : handleAdminCheckLinks;
+      return withRenewedSession(cfg, session, await handler(cfg, env, request));
+    }
+
     if (action.startsWith("delete/") || action.startsWith("edit/")) {
       const isDelete = action.startsWith("delete/");
       if (!sameOrigin(request)) return jsonError("Forbidden", 403);
@@ -2845,7 +3313,7 @@ Disallow: /
       });
     }
     if (request.method === "GET" || request.method === "HEAD") {
-      return serveHtml(request, renderIndexHtml(cfg), "public, max-age=300");
+      return serveHtml(request, renderIndexHtml(cfg), "no-store");
     }
     if (request.method === "POST") return handleCreate(cfg, env, request);
     return jsonError("Method Not Allowed", 405, { "Allow": "GET, HEAD, POST, OPTIONS" });
