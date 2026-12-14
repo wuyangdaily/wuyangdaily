@@ -103,6 +103,7 @@ DOCKER_LOG_MAX_FILE="3"
 # -------------------------
 # 系统目录保护白名单
 # -------------------------
+# 前缀保护：目录本身及其所有子目录都不能删（真正的系统目录）
 SYSTEM_PROTECTED_DIRS=(
     "/"
     "/bin"
@@ -114,48 +115,41 @@ SYSTEM_PROTECTED_DIRS=(
     "/boot"
     "/dev"
     "/etc"
-    "/home"
-    "/opt"
     "/proc"
-    "/root"
     "/run"
     "/sys"
-    "/tmp"
     "/usr"
-    "/usr/bin"
-    "/usr/sbin"
-    "/usr/lib"
-    "/usr/lib32"
-    "/usr/lib64"
-    "/usr/libx32"
-    "/usr/libexec"
-    "/usr/share"
-    "/usr/src"
-    "/usr/include"
-    "/usr/local"
-    "/usr/local/bin"
-    "/usr/local/sbin"
-    "/usr/local/lib"
-    "/usr/local/lib64"
-    "/usr/local/libexec"
-    "/usr/local/share"
-    "/usr/local/src"
+    "/snap"
+    "/var/lib/docker"
+    "/var/lib/containerd"
+)
+
+# 精确保护：只保护目录本身，子目录可删（服务数据常放在这些目录下，卸载要能清干净）
+SYSTEM_PROTECTED_EXACT_DIRS=(
+    "/home"
+    "/opt"
+    "/root"
+    "/srv"
+    "/mnt"
+    "/tmp"
     "/var"
     "/var/lib"
     "/var/log"
-    "/snap"
-    "/srv"
-    "/mnt"
 )
 
 is_system_protected_dir() {
     local dir="$1"
-    # 去掉末尾斜杠（根目录除外），避免 "/etc/" 漏判
-    [ "$dir" != "/" ] && dir="${dir%/}"
+    # 去掉末尾斜杠（根目录除外），避免 "/etc/"、"/root//" 漏判
+    while [ "$dir" != "/" ] && [ "${dir%/}" != "$dir" ]; do
+        dir="${dir%/}"
+    done
     [ -z "$dir" ] && return 1
     local p
+    for p in "${SYSTEM_PROTECTED_EXACT_DIRS[@]}"; do
+        [ "$dir" = "$p" ] && return 0
+    done
     for p in "${SYSTEM_PROTECTED_DIRS[@]}"; do
-        # 根目录只精确匹配，否则 "/etc" 的前缀会误伤所有绝对路径
+        # 根目录只精确匹配，否则 "/" 的前缀会误伤所有绝对路径
         if [ "$p" = "/" ]; then
             [ "$dir" = "/" ] && return 0
         elif [ "$dir" = "$p" ] || [[ "$dir" == "$p"/* ]]; then
