@@ -1076,7 +1076,7 @@ const htmlAdmin = `<!DOCTYPE html>
       }
     
       /* 新增：点击/过期/二维码/编辑扩展 */
-      .sub-text { display:block; margin-top:3px; font-size:12px; color:var(--text-muted); white-space:nowrap; }
+      .sub-text { display:inline; margin-left:8px; font-size:12px; color:var(--text-muted); white-space:nowrap; }
       .time-main { font-size:12px; white-space:nowrap; }
       .time-expire { color:#dc2626; }
       .badge-expired { background:rgba(239,68,68,.14); color:#dc2626; border-color:rgba(239,68,68,.4); }
@@ -1273,8 +1273,8 @@ const htmlAdmin = `<!DOCTYPE html>
       itemsByName = {};
       var now = Date.now();
       var html = "<table><thead><tr>"
-        + '<th style="width:15%">后缀</th><th>原始链接</th>'
-        + '<th style="width:8%">点击</th><th style="width:19%">创建时间</th><th style="width:15%">操作</th>'
+        + '<th style="width:13%">后缀</th><th>原始链接</th>'
+        + '<th style="width:7%">点击</th><th style="width:25%">创建时间</th><th style="width:14%">操作</th>'
         + "</tr></thead><tbody>";
       items.forEach(function (item) {
         itemsByName[item.name] = item;
@@ -2276,7 +2276,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.0.16";
+const WORKER_VERSION = "2.0.17";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
