@@ -766,6 +766,11 @@ get_docker_sources() {
         "https://mirrors.cloud.tencent.com/docker-ce"
         "https://mirror.sjtu.edu.cn/docker-ce"
         "https://mirrors.zju.edu.cn/docker-ce"
+        "https://mirrors.nju.edu.cn/docker-ce"
+        "https://mirrors.sustech.edu.cn/docker-ce"
+        "https://mirrors.nwafu.edu.cn/docker-ce"
+        "https://mirror.nyist.edu.cn/docker-ce"
+        "https://mirrors.hit.edu.cn/docker-ce"
     )
 
     case "$OS" in
