@@ -1220,7 +1220,7 @@ const htmlAdmin = `<!DOCTYPE html>
           <option value="365">从现在起 1 年</option>
           <option value="custom">自定义日期</option>
         </select>
-        <input type="datetime-local" id="editExpiryCustom" style="display:none; margin-top:8px; width:100%; max-width:100%; min-width:0; height:36px; min-height:36px; padding-top:5px; padding-bottom:5px; box-sizing:border-box; -webkit-appearance:none; appearance:none;" />
+        <input type="datetime-local" step="1" id="editExpiryCustom" style="display:none; margin-top:8px; width:100%; max-width:100%; min-width:0; height:36px; min-height:36px; padding-top:5px; padding-bottom:5px; box-sizing:border-box; -webkit-appearance:none; appearance:none;" />
         <div class="hint" id="editExpiryHint"></div>
       </div>
       <div class="modal-field">
@@ -2253,7 +2253,7 @@ const htmlIndexTemplate = `<!DOCTYPE html>
 
           <div class="field" id="expiryCustomField" style="display:none;">
             <label for="expiryCustom">到期时间</label>
-            <input type="datetime-local" id="expiryCustom" />
+            <input type="datetime-local" id="expiryCustom" step="1" />
           </div>
 
           <div class="field">
@@ -2528,7 +2528,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.1.4";
+const WORKER_VERSION = "2.1.5";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
