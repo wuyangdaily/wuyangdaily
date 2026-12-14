@@ -1331,6 +1331,9 @@ const htmlAdmin = `<!DOCTYPE html>
       if (message) document.getElementById("loginError").textContent = message;
       document.getElementById("adminPassword").focus();
     }
+    function sessionExpired() {
+      window.location.href = "/";
+    }
     function showAdminPanel() {
       document.getElementById("loginOverlay").style.display = "none";
       document.getElementById("adminContent").style.display = "block";
@@ -1365,7 +1368,7 @@ const htmlAdmin = `<!DOCTYPE html>
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body)
         });
-        if (resp.status === 401) { closeEditModal(); showLogin("会话已过期，请重新登录"); return; }
+        if (resp.status === 401) { closeEditModal(); sessionExpired(); return; }
         var data = await resp.json().catch(function () { return {}; });
         if (!resp.ok) { alert("编辑失败：" + (data.error || "未知错误")); return; }
         closeEditModal();
@@ -1389,7 +1392,7 @@ const htmlAdmin = `<!DOCTYPE html>
         var qs = new URLSearchParams({ page: String(p), size: String(state.size), sort: state.sort });
         if (state.q) qs.set("q", state.q);
         var res = await fetch(apiBase + "/all?" + qs.toString(), { credentials: "same-origin", cache: "no-store" });
-        if (res.status === 401) { showLogin("会话已过期，请重新登录"); return; }
+        if (res.status === 401) { sessionExpired(); return; }
         if (!res.ok) { alert("加载失败"); return; }
         var data = await res.json();
         state.page = Number(data.page) || p;
@@ -1461,7 +1464,7 @@ const htmlAdmin = `<!DOCTYPE html>
         var res = await fetch(apiBase + "/delete/" + encodeURIComponent(name), {
           method: "POST", credentials: "same-origin", cache: "no-store"
         });
-        if (res.status === 401) { showLogin("会话已过期，请重新登录"); return; }
+        if (res.status === 401) { sessionExpired(); return; }
         if (!res.ok) {
           var data = await res.json().catch(function () { return {}; });
           alert("删除失败：" + (data.error || "未知错误"));
@@ -2171,7 +2174,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.0.1";
+const WORKER_VERSION = "2.0.2";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
