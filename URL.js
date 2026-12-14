@@ -1118,7 +1118,7 @@ const htmlAdmin = `<!DOCTYPE html>
     </style>
 </head>
 <body>
-  <div id="loginOverlay" class="login-overlay">
+  <div id="loginOverlay" class="login-overlay" style="display:none;">
     <div class="brand">
       <div class="brand-dot"></div>
       <span class="brand-title">SHORT URL SERVICE</span>
@@ -2534,7 +2534,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.1.13";
+const WORKER_VERSION = "2.1.14";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
