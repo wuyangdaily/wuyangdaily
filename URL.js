@@ -20,7 +20,7 @@
 //   ALLOW_PRIVATE_TARGETS    是否允许缩短 localhost/内网 IP 链接：true/false，默认 false
 //
 // KV 数据布局：
-//   <key>              -> 长链接，metadata: {createdAt, expiresAt?, pwSalt?, pwHash?, url, urlFull}
+//   <key>              -> 长链接，metadata: {createdAt, expiresAt?, pwSalt?, pwHash?, pwPlain?, url, urlFull}（pwPlain 供后台显示密码）
 //   <sha512(长链接)>   -> key（去重索引，128 位十六进制）
 //   SYS_STATS_<key>    -> 点击数（近似值，内存聚合后批量落盘）
 //   SYS_REVOKED_<nonce>-> 已退出会话的吊销标记（带 TTL）
@@ -448,11 +448,14 @@ function truncateForMetadata(url) {
   return { preview, full: false };
 }
 
-function makeMetadata({ createdAt, expiresAt, pwSalt, pwHash, url }) {
+function makeMetadata({ createdAt, expiresAt, pwSalt, pwHash, pwPlain, url }) {
   const { preview, full } = truncateForMetadata(url);
   const meta = { createdAt: createdAt || 0, url: preview, urlFull: full };
   if (expiresAt) meta.expiresAt = expiresAt;
-  if (pwSalt && pwHash) { meta.pwSalt = pwSalt; meta.pwHash = pwHash; }
+  if (pwSalt && pwHash) {
+    meta.pwSalt = pwSalt; meta.pwHash = pwHash;
+    if (pwPlain) meta.pwPlain = pwPlain; // 后台列表显示用（仅管理员可见）
+  }
   return meta;
 }
 
@@ -465,6 +468,7 @@ function readMetaFields(meta) {
     hasPassword: !!(m.pwSalt && m.pwHash),
     pwSalt: typeof m.pwSalt === "string" ? m.pwSalt : "",
     pwHash: typeof m.pwHash === "string" ? m.pwHash : "",
+    pwPlain: typeof m.pwPlain === "string" ? m.pwPlain : "",
     urlPreview: typeof m.url === "string" ? m.url : "",
     urlFull: m.urlFull === true,
   };
@@ -1074,7 +1078,7 @@ const htmlAdmin = `<!DOCTYPE html>
       /* 新增：点击/过期/二维码/编辑扩展 */
       .sub-text { display:block; margin-top:3px; font-size:12px; color:var(--text-muted); }
       .badge-expired { background:rgba(239,68,68,.14); color:#dc2626; border-color:rgba(239,68,68,.4); }
-      .badge-lock { background:rgba(245,158,11,.16); color:#b45309; border-color:rgba(245,158,11,.45); }
+      .badge-lock { background:rgba(245,158,11,.16); color:#b45309; border-color:rgba(245,158,11,.45); overflow-wrap:anywhere; }
       td.clicks { text-align:center; white-space:nowrap; }
       .modal-field select { width:100%; padding:10px 12px; border-radius:var(--radius-md); border:1px solid var(--input-border); background:var(--input-bg); color:var(--text-main); }
       .modal-field .hint { margin-top:5px; font-size:12px; color:var(--text-muted); }
@@ -1270,7 +1274,10 @@ const htmlAdmin = `<!DOCTYPE html>
         var url = escapeHtml(item.value || "");
         var expired = item.expiresAt && item.expiresAt <= now;
         var suffixCell = '<a href="/' + name + '" target="_blank" rel="noopener noreferrer">/' + name + "</a>";
-        if (item.hasPassword) suffixCell += ' <span class="badge badge-lock">密码</span>';
+        if (item.hasPassword) {
+          suffixCell += ' <span class="badge badge-lock" title="访问密码">密码'
+            + (item.password ? " " + escapeHtml(item.password) : "（旧链接）") + "</span>";
+        }
         if (expired) suffixCell += ' <span class="badge badge-expired">已过期</span>';
         var urlCell = item.missing
           ? '<span style="color: var(--text-muted);">（读取不到，可能刚创建或已被删除）</span>'
@@ -1305,7 +1312,10 @@ const htmlAdmin = `<!DOCTYPE html>
       document.getElementById("editExpiryHint").textContent = item.expiresAt
         ? "当前到期：" + formatTime(item.expiresAt) : "当前：永久有效";
       document.getElementById("editPasswordHint").textContent = item.hasPassword
-        ? "当前已设置访问密码，输入新密码可更换" : "当前无访问密码，输入后即设置";
+        ? (item.password
+          ? "当前密码：" + item.password + "，输入新密码可更换"
+          : "当前已设置访问密码（旧链接不显示，重设一次后可显示），输入新密码可更换")
+        : "当前无访问密码，输入后即设置";
       document.getElementById("editModal").classList.add("active");
       document.getElementById("editKey").focus();
     }
@@ -2234,7 +2244,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.0.4";
+const WORKER_VERSION = "2.0.5";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
@@ -2339,7 +2349,8 @@ async function handleCreate(cfg, env, request) {
 
   const pw = linkPassword ? await hashLinkPassword(linkPassword) : {};
   const metadata = makeMetadata({
-    createdAt: Date.now(), expiresAt, pwSalt: pw.pwSalt, pwHash: pw.pwHash, url: normalizedUrl,
+    createdAt: Date.now(), expiresAt, pwSalt: pw.pwSalt, pwHash: pw.pwHash,
+    pwPlain: linkPassword || "", url: normalizedUrl,
   });
   // KV 无 CAS 且最终一致，不做 put 后回读校验（会误报冲突）；并发同后缀以最后写入为准
   await env.LINKS.put(key, normalizedUrl, { metadata });
@@ -2404,6 +2415,7 @@ async function handleAdminList(cfg, env, request, url) {
     return {
       name: it.name, value, missing, clicks,
       createdAt: it.createdAt, expiresAt: it.expiresAt, hasPassword: it.hasPassword,
+      password: it.hasPassword && it.pwPlain ? it.pwPlain : null,
     };
   }));
 
@@ -2461,8 +2473,12 @@ async function handleAdminEdit(cfg, env, request, oldKey) {
 
   let pwSalt = oldFields.pwSalt;
   let pwHash = oldFields.pwHash;
-  if (passwordAction === "clear") { pwSalt = ""; pwHash = ""; }
-  if (passwordAction === "set") ({ pwSalt, pwHash } = await hashLinkPassword(body.newPassword));
+  let pwPlain = oldFields.pwPlain;
+  if (passwordAction === "clear") { pwSalt = ""; pwHash = ""; pwPlain = ""; }
+  if (passwordAction === "set") {
+    ({ pwSalt, pwHash } = await hashLinkPassword(body.newPassword));
+    pwPlain = body.newPassword;
+  }
 
   let expiresAt = oldFields.expiresAt;
   if (expiryAction === "never") expiresAt = 0;
@@ -2470,7 +2486,7 @@ async function handleAdminEdit(cfg, env, request, oldKey) {
 
   await removeHashIndex(env, old.value, oldKey);
   const metadata = makeMetadata({
-    createdAt: oldFields.createdAt, expiresAt, pwSalt, pwHash, url: normalizedUrl,
+    createdAt: oldFields.createdAt, expiresAt, pwSalt, pwHash, pwPlain, url: normalizedUrl,
   });
   await env.LINKS.put(newKey, normalizedUrl, { metadata });
   await writeHashIndex(env, normalizedUrl, newKey);
