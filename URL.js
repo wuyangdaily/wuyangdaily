@@ -617,7 +617,7 @@ function htmlMessagePage(title, bodyHtml, status = 404) {
   h1 { margin:0 0 10px; font-size:20px; }
   p { margin:0 0 18px; font-size:14px; color:#6b7280; line-height:1.6; }
   a.btn, button.btn { display:inline-block; padding:11px 22px; border:none; border-radius:12px; background-image:linear-gradient(90deg,#2563eb,#4f46e5); color:#fff; font-size:14px; font-weight:600; text-decoration:none; cursor:pointer; }
-  input { width:100%; box-sizing:border-box; padding:12px 14px; margin-bottom:14px; border-radius:12px; border:1px solid rgba(148,163,184,.7); background:rgba(255,255,255,.98); font-size:14px; outline:none; }
+  input { width:100%; box-sizing:border-box; padding:12px 14px; margin-bottom:14px; border-radius:12px; border:1px solid rgba(148,163,184,.7); background:rgba(255,255,255,.98); font-size:16px; outline:none; }
   .error { color:#ef4444; font-size:13px; margin:-6px 0 12px; }
 </style>
 </head>
@@ -1081,6 +1081,7 @@ const htmlAdmin = `<!DOCTYPE html>
       .badge-lock { background:rgba(245,158,11,.16); color:#b45309; border-color:rgba(245,158,11,.45); overflow-wrap:anywhere; }
       td.clicks { text-align:center; white-space:nowrap; }
       html, body { overflow-x: hidden; }
+      @media (max-width:720px) { input, select, textarea { font-size: 16px; } }
       /* 后缀列（PC/移动端统一）：徽标靠左，后缀链接靠右 */
       td[data-label="后缀"] { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
       td[data-label="后缀"] .badge { order:1; }
@@ -1998,7 +1999,8 @@ const htmlIndexTemplate = `<!DOCTYPE html>
     .captcha-error { font-size: 12px; color: #ef4444; margin-top: 4px; display: none; }
     /* 页面锁死不滚动（背景光晕层 inset:-80px 会撑宽页面）；内容超高时只在卡片内滚 */
     html, body { height: 100%; overflow: hidden; }
-    .page { height: 100dvh; min-height: 0; overflow: clip; }
+    .page { height: 100dvh; height: 100svh; min-height: 0; overflow: clip; }
+    input, select, textarea { font-size: 16px; }
     .shell { min-height: 0; }
     .shell .brand { flex: none; }
     .shell .card { max-height: calc(100% - 40px); overflow-y: auto; }
@@ -2258,7 +2260,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.0.11";
+const WORKER_VERSION = "2.0.12";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
