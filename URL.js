@@ -1220,7 +1220,10 @@ const htmlAdmin = `<!DOCTYPE html>
           <option value="365">从现在起 1 年</option>
           <option value="custom">自定义日期</option>
         </select>
-        <input type="datetime-local" step="1" id="editExpiryCustom" style="display:none; margin-top:8px; width:100%; max-width:100%; min-width:0; height:36px; min-height:36px; padding-top:5px; padding-bottom:5px; box-sizing:border-box; -webkit-appearance:none; appearance:none;" />
+        <div id="editExpiryCustomWrap" style="display:none; margin-top:8px; gap:8px; align-items:stretch;">
+          <input type="datetime-local" step="1" id="editExpiryCustom" style="flex:1; min-width:0; height:36px; min-height:36px; padding-top:5px; padding-bottom:5px; box-sizing:border-box; -webkit-appearance:none; appearance:none;" />
+          <input type="number" id="editExpirySeconds" min="0" max="59" placeholder="秒" style="width:72px; flex:none; height:36px; min-height:36px; padding-top:5px; padding-bottom:5px; box-sizing:border-box;" />
+        </div>
         <div class="hint" id="editExpiryHint"></div>
       </div>
       <div class="modal-field">
@@ -1477,8 +1480,9 @@ const htmlAdmin = `<!DOCTYPE html>
       document.getElementById("editKey").value = item.name;
       document.getElementById("editUrl").value = item.value || "";
       document.getElementById("editExpiry").value = "keep";
-      document.getElementById("editExpiryCustom").style.display = "none";
+      document.getElementById("editExpiryCustomWrap").style.display = "none";
       document.getElementById("editExpiryCustom").value = "";
+      document.getElementById("editExpirySeconds").value = "";
       document.getElementById("editMaxVisits").value = item.maxVisits ? item.maxVisits : "";
       document.getElementById("editAutoDelete").checked = !!item.autoDelete;
       document.getElementById("editPassword").value = "";
@@ -1588,7 +1592,11 @@ const htmlAdmin = `<!DOCTYPE html>
       else if (expirySel === "never") body.expiryAction = "never";
       else if (expirySel === "custom") {
         var cv = document.getElementById("editExpiryCustom").value;
-        var ts = cv ? new Date(cv).getTime() : 0;
+        var sec = Number(document.getElementById("editExpirySeconds").value) || 0;
+        if (sec < 0 || sec > 59 || !Number.isInteger(sec)) { alert("秒数需为 0-59"); return; }
+        var dObj = cv ? new Date(cv) : null;
+        if (dObj) dObj.setSeconds(sec, 0);
+        var ts = dObj ? dObj.getTime() : 0;
         if (!ts || ts <= Date.now()) { alert("请选择一个未来的到期时间"); return; }
         body.expiryAction = "custom"; body.expiresAt = ts;
       }
@@ -1794,7 +1802,7 @@ const htmlAdmin = `<!DOCTYPE html>
     document.getElementById("loginForm").addEventListener("submit", attemptLogin);
     document.getElementById("saveEditBtn").addEventListener("click", saveEdit);
     document.getElementById("editExpiry").addEventListener("change", function () {
-      document.getElementById("editExpiryCustom").style.display = this.value === "custom" ? "block" : "none";
+      document.getElementById("editExpiryCustomWrap").style.display = this.value === "custom" ? "flex" : "none";
     });
     document.getElementById("qrDownloadBtn").addEventListener("click", downloadQr);
     document.getElementById("jumpInput").addEventListener("keydown", function (e) { if (e.key === "Enter") jumpPage(); });
@@ -2253,7 +2261,10 @@ const htmlIndexTemplate = `<!DOCTYPE html>
 
           <div class="field" id="expiryCustomField" style="display:none;">
             <label for="expiryCustom">到期时间</label>
-            <input type="datetime-local" id="expiryCustom" step="1" />
+            <div style="display:flex; gap:8px; align-items:stretch;">
+              <input type="datetime-local" id="expiryCustom" step="1" style="flex:1; min-width:0;" />
+              <input type="number" id="expirySeconds" min="0" max="59" placeholder="秒" style="width:72px; flex:none; height:36px; min-height:36px; padding-top:5px; padding-bottom:5px;" />
+            </div>
           </div>
 
           <div class="field">
@@ -2377,7 +2388,11 @@ const htmlIndexTemplate = `<!DOCTYPE html>
       var expiresAt = 0;
       if (expirySel === "custom") {
         var cv = document.getElementById("expiryCustom").value;
-        expiresAt = cv ? new Date(cv).getTime() : 0;
+        var sec = Number(document.getElementById("expirySeconds").value) || 0;
+        if (sec < 0 || sec > 59 || !Number.isInteger(sec)) { alert("秒数需为 0-59"); return; }
+        var dObj = cv ? new Date(cv) : null;
+        if (dObj) dObj.setSeconds(sec, 0);
+        expiresAt = dObj ? dObj.getTime() : 0;
         if (!expiresAt || expiresAt <= Date.now()) { alert("请选择一个未来的到期时间"); return; }
       }
       var maxVisitsRaw = document.getElementById("maxVisits").value.trim();
@@ -2436,6 +2451,7 @@ const htmlIndexTemplate = `<!DOCTYPE html>
         document.getElementById("pw").value = "";
         document.getElementById("expiry").value = "0";
         document.getElementById("expiryCustom").value = "";
+        document.getElementById("expirySeconds").value = "";
         document.getElementById("expiryCustomField").style.display = "none";
         document.getElementById("maxVisits").value = "";
         document.getElementById("autoDelete").checked = false;
@@ -2528,7 +2544,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.1.5";
+const WORKER_VERSION = "2.1.6";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
