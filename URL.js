@@ -2190,8 +2190,8 @@ const htmlIndexTemplate = `<!DOCTYPE html>
       background: transparent; border: 1px solid var(--input-border);
     }
     .captcha-error { font-size: 12px; color: #ef4444; margin-top: 4px; display: none; }
-    .captcha-wrapper { height: 52px; min-height: 52px; overflow: hidden; }
-    .captcha-wrapper > div { transform: scale(0.8); transform-origin: left center; flex: none; }
+    .captcha-wrapper { width: 180px; height: 39px; min-height: 39px; overflow: hidden; border: 1px solid #d1d5db; border-radius: 4px; box-sizing: border-box; }
+    .captcha-wrapper > div { transform: scale(0.6); transform-origin: left center; flex: none; }
     .pw-row { display:flex; gap:8px; }
     .pw-row input { flex:1; min-width:0; }
     .rand-btn { flex:none; padding:0 14px; border-radius:var(--radius-md); cursor:pointer; font-size:14px; font-weight:550; color:var(--text-main); background:transparent; border:1px solid var(--input-border); }
@@ -2530,7 +2530,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.1.8";
+const WORKER_VERSION = "2.1.9";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
