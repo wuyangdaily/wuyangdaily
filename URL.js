@@ -1241,7 +1241,7 @@ const htmlAdmin = `<!DOCTYPE html>
     var itemsByName = {};
     var qrCurrent = { name: "", svg: "" };
 
-    var state = { page: 1, size: 10, sort: "name", q: "", total: 0, totalPages: 1, loading: false, pendingPage: null };
+    var state = { page: 1, size: 10, sort: "name", q: "", total: 0, totalPages: 1, loading: false, pendingPage: null, gone: {} };
 
     function escapeHtml(input) {
       return String(input == null ? "" : input)
@@ -1439,6 +1439,7 @@ const htmlAdmin = `<!DOCTYPE html>
         if (resp.status === 401) { closeEditModal(); sessionExpired(); return; }
         var data = await resp.json().catch(function () { return {}; });
         if (!resp.ok) { alert("编辑失败：" + (data.error || "未知错误")); return; }
+        if (newKey !== editingItem.name) state.gone[editingItem.name] = Date.now();
         closeEditModal();
         loadPage(state.page);
       } catch (err) {
@@ -1468,6 +1469,15 @@ const htmlAdmin = `<!DOCTYPE html>
         state.total = Number(data.total) || 0;
         state.totalPages = Math.max(1, Number(data.totalPages) || 1);
         var items = Array.isArray(data.links) ? data.links : [];
+        var nowTs = Date.now();
+        var beforeCount = items.length;
+        items = items.filter(function (it) {
+          var ts = state.gone[it.name];
+          if (!ts) return true;
+          if (nowTs - ts > 90000) { delete state.gone[it.name]; return true; }
+          return false;
+        });
+        if (items.length !== beforeCount) state.total = Math.max(0, state.total - (beforeCount - items.length));
         if (!items.length) renderEmpty(state.q ? "没有匹配的链接" : "暂无数据");
         else renderTable(items);
       } catch (e) {
@@ -1541,6 +1551,7 @@ const htmlAdmin = `<!DOCTYPE html>
           if (btn) { btn.disabled = false; btn.textContent = "删除"; }
           return;
         }
+        state.gone[name] = Date.now();
         loadPage(state.page);
       } catch (e) {
         alert("请求失败");
@@ -2277,7 +2288,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.0.17";
+const WORKER_VERSION = "2.0.18";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
