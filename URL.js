@@ -1220,7 +1220,7 @@ const htmlAdmin = `<!DOCTYPE html>
           <option value="365">从现在起 1 年</option>
           <option value="custom">自定义日期</option>
         </select>
-        <input type="datetime-local" id="editExpiryCustom" style="display:none; margin-top:8px; width:100%; max-width:100%; min-width:0; height:48px; min-height:48px; box-sizing:border-box; -webkit-appearance:none; appearance:none;" />
+        <input type="datetime-local" id="editExpiryCustom" style="display:none; margin-top:8px; width:100%; max-width:100%; min-width:0; height:36px; min-height:36px; padding-top:5px; padding-bottom:5px; box-sizing:border-box; -webkit-appearance:none; appearance:none;" />
         <div class="hint" id="editExpiryHint"></div>
       </div>
       <div class="modal-field">
@@ -2197,7 +2197,7 @@ const htmlIndexTemplate = `<!DOCTYPE html>
     .check-row input { width:18px; height:18px; flex:none; }
     input[type="datetime-local"], input[type="number"] { width:100%; max-width:100%; min-width:0; padding:11px 12px; border-radius:var(--radius-md); border:1px solid var(--input-border); background:var(--input-bg); color:var(--text-main); outline:none; box-sizing:border-box; -webkit-appearance:none; appearance:none; }
     #expiryCustomField { min-width:0; }
-    input[type="datetime-local"] { height:48px; min-height:48px; }
+    input[type="datetime-local"] { height:36px; min-height:36px; padding-top:5px; padding-bottom:5px; }
     /* 页面锁死不滚动（背景光晕层 inset:-80px 会撑宽页面）；内容超高时只在卡片内滚 */
     html, body { height: 100%; overflow: hidden; }
     .page { height: 100dvh; height: 100svh; min-height: 0; overflow: clip; }
@@ -2528,7 +2528,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.1.3";
+const WORKER_VERSION = "2.1.4";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
