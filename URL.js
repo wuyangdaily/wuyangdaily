@@ -2234,7 +2234,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.0.3";
+const WORKER_VERSION = "2.0.4";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
@@ -2498,13 +2498,18 @@ function mergeQueryAndRedirect(target, incomingUrl) {
 
 function passwordPage(pathWithQuery, errorMessage) {
   const errorHtml = errorMessage ? `<div class="error">${escapeHtmlText(errorMessage)}</div>` : "";
-  return htmlMessagePage("需要访问密码", `
+  const resp = htmlMessagePage("需要访问密码", `
 <p>这个短链接设置了访问密码，请输入后打开。</p>
 <form method="POST" action="${escapeHtmlText(pathWithQuery)}">
 <input type="password" name="password" placeholder="请输入访问密码" autocomplete="off" autofocus required />
 ${errorHtml}
 <button class="btn" type="submit" style="width:100%;">打开链接</button>
 </form>`, 401);
+  // 密码提交后要 302 跳到外部目标网址，form-action 'self' 会把重定向链拦下导致点击无反应
+  const relaxed = new Response(resp.body, resp);
+  relaxed.headers.set("Content-Security-Policy",
+    SECURITY_HEADERS["Content-Security-Policy"].replace("form-action 'self'", "form-action 'self' https: http:"));
+  return relaxed;
 }
 
 async function handleRedirect(cfg, env, ctx, request, url, key) {
