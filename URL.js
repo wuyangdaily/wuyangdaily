@@ -2271,7 +2271,7 @@ const htmlIndexTemplate = `<!DOCTYPE html>
               <label for="maxVisits">最大访问次数（可选）</label>
               <input type="number" id="maxVisits" placeholder="留空不限" min="1" max="1000000" />
             </div>
-            <div class="field">
+            <div class="field" id="autoDeleteField" style="display:none;">
               <label>&nbsp;</label>
               <label class="check-row"><input type="checkbox" id="autoDelete" /> 过期自动删除</label>
             </div>
@@ -2357,8 +2357,10 @@ const htmlIndexTemplate = `<!DOCTYPE html>
     }
 
     function onExpiryChange() {
-      var custom = document.getElementById("expiry").value === "custom";
-      document.getElementById("expiryCustomField").style.display = custom ? "block" : "none";
+      var v = document.getElementById("expiry").value;
+      document.getElementById("expiryCustomField").style.display = v === "custom" ? "block" : "none";
+      document.getElementById("autoDeleteField").style.display = v !== "0" ? "block" : "none";
+      if (v === "0") document.getElementById("autoDelete").checked = false;
     }
     function randomPassword() {
       var chars = "ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
@@ -2441,6 +2443,7 @@ const htmlIndexTemplate = `<!DOCTYPE html>
         document.getElementById("expiryCustomField").style.display = "none";
         document.getElementById("maxVisits").value = "";
         document.getElementById("autoDelete").checked = false;
+        onExpiryChange();
         var qrBox = document.getElementById("qrBox");
         var dlBtn = document.getElementById("qrDownloadBtn");
         try {
@@ -2530,7 +2533,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.1.10";
+const WORKER_VERSION = "2.1.11";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
