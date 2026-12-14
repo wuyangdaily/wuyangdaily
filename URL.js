@@ -1108,6 +1108,12 @@ const htmlAdmin = `<!DOCTYPE html>
       .qr-box { display:flex; justify-content:center; padding:14px; background:#fff; border-radius:var(--radius-lg); }
       .qr-box svg { width:220px; height:220px; }
       .qr-link { margin-top:12px; text-align:center; font-size:13px; word-break:break-all; color:var(--text-sub); }
+      @media (max-width:720px) {
+        #pagerBar { flex-wrap:nowrap !important; gap:6px !important; }
+        #pagerBar .btn { padding:8px 10px; white-space:nowrap; }
+        #pagerBar #jumpInput { width:54px; }
+        #pagerBar .pager-info { font-size:12px; }
+      }
       input[type="text"] { max-width:100%; }
       @media (prefers-color-scheme: dark) {
         .btn-ghost { background:rgba(15,23,42,.6); }
@@ -1183,7 +1189,7 @@ const htmlAdmin = `<!DOCTYPE html>
           </div>
         </div>
         <div id="linkContent" style="margin-top: 4px;"></div>
-        <div class="tool-group" style="margin-top:16px; display:flex; gap:10px; align-items:center; justify-content:center; flex-wrap:wrap;">
+        <div class="tool-group" id="pagerBar" style="margin-top:16px; display:flex; gap:10px; align-items:center; justify-content:center; flex-wrap:wrap;">
           <button class="btn btn-ghost" id="prevBtn" onclick="prevPage()">上一页</button>
           <button class="btn btn-ghost" id="nextBtn" onclick="nextPage()">下一页</button>
           <span class="pager-info" id="pageInfo"></span>
@@ -2534,7 +2540,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.1.14";
+const WORKER_VERSION = "2.1.15";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
