@@ -1076,7 +1076,8 @@ const htmlAdmin = `<!DOCTYPE html>
       }
     
       /* 新增：点击/过期/二维码/编辑扩展 */
-      .sub-text { display:block; margin-top:3px; font-size:12px; color:var(--text-muted); }
+      .sub-text { display:block; margin-top:3px; font-size:12px; color:var(--text-muted); white-space:nowrap; }
+      .time-main { font-size:12px; white-space:nowrap; }
       .badge-expired { background:rgba(239,68,68,.14); color:#dc2626; border-color:rgba(239,68,68,.4); }
       .badge-lock { background:rgba(245,158,11,.16); color:#b45309; border-color:rgba(245,158,11,.45); overflow-wrap:anywhere; }
       td.clicks { text-align:center; white-space:nowrap; }
@@ -1288,7 +1289,7 @@ const htmlAdmin = `<!DOCTYPE html>
         var urlCell = item.missing
           ? '<span style="color: var(--text-muted);">（读取不到，可能刚创建或已被删除）</span>'
           : (url ? '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + url + "</a>" : '<span style="color: var(--text-muted);">（空）</span>');
-        var timeCell = escapeHtml(formatTime(item.createdAt));
+        var timeCell = '<span class="time-main">' + escapeHtml(formatTime(item.createdAt)) + "</span>";
         if (item.expiresAt) {
           timeCell += '<span class="sub-text">' + (expired ? "已于 " : "到期 ") + escapeHtml(formatTime(item.expiresAt)) + "</span>";
         }
@@ -2274,7 +2275,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.0.14";
+const WORKER_VERSION = "2.0.15";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
