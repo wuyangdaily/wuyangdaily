@@ -1275,8 +1275,8 @@ const htmlAdmin = `<!DOCTYPE html>
         var expired = item.expiresAt && item.expiresAt <= now;
         var suffixCell = '<a href="/' + name + '" target="_blank" rel="noopener noreferrer">/' + name + "</a>";
         if (item.hasPassword) {
-          suffixCell += ' <span class="badge badge-lock" title="访问密码">密码'
-            + (item.password ? " " + escapeHtml(item.password) : "（旧链接）") + "</span>";
+          suffixCell += ' <span class="badge badge-lock" title="访问密码">'
+            + (item.password ? escapeHtml(item.password) : "旧链接") + "</span>";
         }
         if (expired) suffixCell += ' <span class="badge badge-expired">已过期</span>';
         var urlCell = item.missing
@@ -2244,7 +2244,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.0.5";
+const WORKER_VERSION = "2.0.6";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
