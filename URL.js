@@ -558,6 +558,7 @@ function recordClick(env, ctx, key) {
 
 // ==================== 后台列表索引 ====================
 const __adminListCache = { at: 0, items: null };
+const __goneKeys = new Map(); // 刚删除/改名的旧后缀 -> 时间戳，过滤 KV 传播延迟带回的幽灵条目
 function invalidateAdminListCache() {
   __adminListCache.at = 0;
   __adminListCache.items = null;
@@ -1242,6 +1243,15 @@ const htmlAdmin = `<!DOCTYPE html>
     var qrCurrent = { name: "", svg: "" };
 
     var state = { page: 1, size: 10, sort: "name", q: "", total: 0, totalPages: 1, loading: false, pendingPage: null, gone: {} };
+    try {
+      var savedGone = JSON.parse(localStorage.getItem("url_admin_gone") || "{}");
+      var nowG = Date.now();
+      Object.keys(savedGone).forEach(function (k) { if (nowG - savedGone[k] < 120000) state.gone[k] = savedGone[k]; });
+    } catch (e) {}
+    function markGone(name) {
+      state.gone[name] = Date.now();
+      try { localStorage.setItem("url_admin_gone", JSON.stringify(state.gone)); } catch (e) {}
+    }
 
     function escapeHtml(input) {
       return String(input == null ? "" : input)
@@ -1439,7 +1449,7 @@ const htmlAdmin = `<!DOCTYPE html>
         if (resp.status === 401) { closeEditModal(); sessionExpired(); return; }
         var data = await resp.json().catch(function () { return {}; });
         if (!resp.ok) { alert("编辑失败：" + (data.error || "未知错误")); return; }
-        if (newKey !== editingItem.name) state.gone[editingItem.name] = Date.now();
+        if (newKey !== editingItem.name) markGone(editingItem.name);
         closeEditModal();
         loadPage(state.page);
       } catch (err) {
@@ -1474,7 +1484,7 @@ const htmlAdmin = `<!DOCTYPE html>
         items = items.filter(function (it) {
           var ts = state.gone[it.name];
           if (!ts) return true;
-          if (nowTs - ts > 90000) { delete state.gone[it.name]; return true; }
+          if (nowTs - ts > 120000) { delete state.gone[it.name]; try { localStorage.setItem("url_admin_gone", JSON.stringify(state.gone)); } catch (e) {} return true; }
           return false;
         });
         if (items.length !== beforeCount) state.total = Math.max(0, state.total - (beforeCount - items.length));
@@ -1551,7 +1561,7 @@ const htmlAdmin = `<!DOCTYPE html>
           if (btn) { btn.disabled = false; btn.textContent = "删除"; }
           return;
         }
-        state.gone[name] = Date.now();
+        markGone(name);
         loadPage(state.page);
       } catch (e) {
         alert("请求失败");
@@ -2172,6 +2182,10 @@ const htmlIndexTemplate = `<!DOCTYPE html>
           alert("错误：" + (d.error || "生成失败"));
           return;
         }
+        try {
+          var goneMap = JSON.parse(localStorage.getItem("url_admin_gone") || "{}");
+          if (goneMap[d.key.slice(1)]) { delete goneMap[d.key.slice(1)]; localStorage.setItem("url_admin_gone", JSON.stringify(goneMap)); }
+        } catch (e) {}
         var full = window.location.origin + d.key;
         lastResult = { full: full, key: d.key.slice(1), svg: "" };
         var linkEl = document.getElementById("link");
@@ -2288,7 +2302,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.0.18";
+const WORKER_VERSION = "2.0.19";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
@@ -2399,6 +2413,7 @@ async function handleCreate(cfg, env, request) {
   // KV 无 CAS 且最终一致，不做 put 后回读校验（会误报冲突）；并发同后缀以最后写入为准
   await env.LINKS.put(key, normalizedUrl, { metadata });
   await writeHashIndex(env, normalizedUrl, key);
+  __goneKeys.delete(key);
   invalidateAdminListCache();
   return jsonResponse({ key: "/" + key, expiresAt, hasPassword: !!linkPassword });
 }
@@ -2413,6 +2428,11 @@ async function handleAdminList(cfg, env, request, url) {
 
   await flushClicks(env); // 让本 isolate 的点击数先落盘，后台数字更准
   let index = await getAdminIndexCached(env);
+  if (__goneKeys.size) {
+    const nowTs = Date.now();
+    for (const [k, ts] of __goneKeys) if (nowTs - ts > 120000) __goneKeys.delete(k);
+    if (__goneKeys.size) index = index.filter((it) => !__goneKeys.has(it.name));
+  }
 
   if (q) {
     // 没有元数据预览的老链接需要读值才能搜长链接；新链接只比对元数据，不逐个读 KV
@@ -2472,6 +2492,7 @@ async function handleAdminDelete(cfg, env, request, keyDel) {
   if (longUrl) await removeHashIndex(env, longUrl, keyDel);
   await env.LINKS.delete("SYS_STATS_" + keyDel);
   await env.LINKS.delete(keyDel);
+  __goneKeys.set(keyDel, Date.now());
   invalidateAdminListCache();
   return jsonResponse({ success: true, existed: longUrl !== null });
 }
@@ -2539,7 +2560,9 @@ async function handleAdminEdit(cfg, env, request, oldKey) {
     if (stats !== null) await env.LINKS.put("SYS_STATS_" + newKey, stats);
     await env.LINKS.delete("SYS_STATS_" + oldKey);
     await env.LINKS.delete(oldKey);
+    __goneKeys.set(oldKey, Date.now());
   }
+  __goneKeys.delete(newKey);
   invalidateAdminListCache();
   return jsonResponse({ success: true, key: "/" + newKey, expiresAt, hasPassword: !!(pwSalt && pwHash) });
 }
