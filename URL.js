@@ -2193,7 +2193,8 @@ const htmlIndexTemplate = `<!DOCTYPE html>
     .captcha-wrapper { width: 180px; height: 39px; min-height: 39px; overflow: hidden; box-sizing: border-box; }
     .captcha-wrapper > div { transform: scale(0.6); transform-origin: left center; flex: none; }
     .pw-row { display:flex; gap:8px; }
-    .pw-row input { flex:1; min-width:0; }
+    .pw-row input { flex:none; width: calc(50% - 5px); min-width:0; box-sizing:border-box; }
+    #maxVisitsField { flex:none; width: calc(50% - 5px); }
     .rand-btn { flex:none; padding:0 14px; border-radius:var(--radius-md); cursor:pointer; font-size:14px; font-weight:550; color:var(--text-main); background:transparent; border:1px solid var(--input-border); }
     .check-row { display:flex; align-items:center; gap:8px; font-size:14px; color:var(--text-main); cursor:pointer; padding:11px 0; }
     .check-row input { width:18px; height:18px; flex:none; }
@@ -2267,7 +2268,7 @@ const htmlIndexTemplate = `<!DOCTYPE html>
           </div>
 
           <div class="inline-row">
-            <div class="field">
+            <div class="field" id="maxVisitsField">
               <label for="maxVisits">最大访问次数（可选）</label>
               <input type="number" id="maxVisits" placeholder="留空不限" min="1" max="1000000" />
             </div>
@@ -2533,7 +2534,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.1.11";
+const WORKER_VERSION = "2.1.12";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
