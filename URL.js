@@ -1132,7 +1132,7 @@ const htmlAdmin = `<!DOCTYPE html>
     <div class="card login-card">
       <div class="card-header">
         <h2>管理后台登录</h2>
-        <span class="badge">SECURE</span>
+        <a class="badge" href="/" style="text-decoration:none; cursor:pointer;">SECURE</a>
       </div>
       <form id="loginForm">
         <div class="field">
@@ -2542,7 +2542,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.2.0";
+const WORKER_VERSION = "2.2.1";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
