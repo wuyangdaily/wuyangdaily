@@ -1995,16 +1995,19 @@ const htmlIndexTemplate = `<!DOCTYPE html>
       background: transparent; border: 1px solid var(--input-border);
     }
     .captcha-error { font-size: 12px; color: #ef4444; margin-top: 4px; display: none; }
+    /* 品牌行贴在卡片正上方，与卡片同宽左对齐 */
+    .shell { flex-direction: column; }
+    .shell .brand { width: 100%; max-width: 520px; margin: 0 0 14px; }
   </style>
 </head>
 <body>
   <div class="page">
-    <header class="brand">
-      <div class="brand-dot"></div>
-      <span class="brand-title">SHORT URL SERVICE</span>
-    </header>
-
     <main class="shell">
+      <header class="brand">
+        <div class="brand-dot"></div>
+        <span class="brand-title">SHORT URL SERVICE</span>
+      </header>
+
       <section class="card">
         <div class="card-header">
           <div class="title-row">
@@ -2248,7 +2251,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.0.8";
+const WORKER_VERSION = "2.0.9";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
