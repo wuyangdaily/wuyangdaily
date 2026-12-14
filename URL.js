@@ -1181,15 +1181,15 @@ const htmlAdmin = `<!DOCTYPE html>
             <button class="btn btn-ghost" onclick="applySearch()">搜索</button>
             <button class="btn btn-ghost" onclick="clearSearch()">清除</button>
           </div>
-          <div class="tool-group">
-            <button class="btn btn-ghost" id="prevBtn" onclick="prevPage()">上一页</button>
-            <button class="btn btn-ghost" id="nextBtn" onclick="nextPage()">下一页</button>
-            <span class="pager-info" id="pageInfo"></span>
-            <input id="jumpInput" type="number" min="1" placeholder="页码" />
-            <button class="btn btn-primary" onclick="jumpPage()">跳转</button>
-          </div>
         </div>
         <div id="linkContent" style="margin-top: 4px;"></div>
+        <div class="tool-group" style="margin-top:16px; display:flex; gap:10px; align-items:center; justify-content:center; flex-wrap:wrap;">
+          <button class="btn btn-ghost" id="prevBtn" onclick="prevPage()">上一页</button>
+          <button class="btn btn-ghost" id="nextBtn" onclick="nextPage()">下一页</button>
+          <span class="pager-info" id="pageInfo"></span>
+          <input id="jumpInput" type="number" min="1" placeholder="页码" />
+          <button class="btn btn-primary" onclick="jumpPage()">跳转</button>
+        </div>
       </section>
     </div>
   </div>
@@ -2526,7 +2526,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.1.0";
+const WORKER_VERSION = "2.1.1";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
