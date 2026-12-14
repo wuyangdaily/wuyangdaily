@@ -2190,7 +2190,7 @@ const htmlIndexTemplate = `<!DOCTYPE html>
       background: transparent; border: 1px solid var(--input-border);
     }
     .captcha-error { font-size: 12px; color: #ef4444; margin-top: 4px; display: none; }
-    .captcha-wrapper { width: 180px; height: 39px; min-height: 39px; overflow: hidden; border: 1px solid #d1d5db; border-radius: 4px; box-sizing: border-box; }
+    .captcha-wrapper { width: 180px; height: 39px; min-height: 39px; overflow: hidden; box-sizing: border-box; }
     .captcha-wrapper > div { transform: scale(0.6); transform-origin: left center; flex: none; }
     .pw-row { display:flex; gap:8px; }
     .pw-row input { flex:1; min-width:0; }
@@ -2530,7 +2530,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.1.9";
+const WORKER_VERSION = "2.1.10";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
