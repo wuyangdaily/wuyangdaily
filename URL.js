@@ -1986,7 +1986,8 @@ const htmlIndexTemplate = `<!DOCTYPE html>
       border: 1px solid var(--input-border); background: var(--input-bg); color: var(--text-main); outline: none;
     }
     input[type="password"]:focus { border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary-border), 0 0 0 6px var(--input-focus-ring); }
-    .result-meta { font-size: 12px; color: var(--text-sub); margin-bottom: 10px; }
+    .result-meta { font-size: 12px; color: var(--text-sub); margin-bottom: 10px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+    .pw-badge { display:inline-flex; align-items:center; padding:2px 10px; border-radius:999px; font-size:12px; font-weight:600; background:rgba(245,158,11,.16); color:#b45309; border:1px solid rgba(245,158,11,.45); overflow-wrap:anywhere; }
     .qr-box { display: flex; justify-content: center; padding: 12px; background: #fff; border-radius: var(--radius-md); margin-bottom: 10px; }
     .qr-box svg { width: 180px; height: 180px; }
     .btn-row { display: flex; gap: 10px; }
@@ -2167,10 +2168,23 @@ const htmlIndexTemplate = `<!DOCTYPE html>
         a.rel = "noopener noreferrer";
         a.textContent = full;
         linkEl.appendChild(a);
-        var metaParts = [];
-        metaParts.push(d.expiresAt ? "到期：" + formatTime(d.expiresAt) : "永久有效");
-        if (d.hasPassword) metaParts.push("带访问密码");
-        document.getElementById("resultMeta").textContent = metaParts.join(" · ");
+        var metaEl = document.getElementById("resultMeta");
+        metaEl.innerHTML = "";
+        var metaText = document.createElement("span");
+        metaText.textContent = d.expiresAt ? "到期：" + formatTime(d.expiresAt) : "永久有效";
+        metaEl.appendChild(metaText);
+        if (d.hasPassword && pw) {
+          var pwBadge = document.createElement("span");
+          pwBadge.className = "pw-badge";
+          pwBadge.title = "访问密码";
+          pwBadge.textContent = pw;
+          metaEl.appendChild(pwBadge);
+        }
+        // 生成成功后清空上方输入框
+        document.getElementById("u").value = "";
+        document.getElementById("k").value = "";
+        document.getElementById("pw").value = "";
+        document.getElementById("expiry").value = "0";
         var qrBox = document.getElementById("qrBox");
         var dlBtn = document.getElementById("qrDownloadBtn");
         try {
@@ -2260,7 +2274,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.0.13";
+const WORKER_VERSION = "2.0.14";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
