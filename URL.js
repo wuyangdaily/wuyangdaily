@@ -1218,9 +1218,9 @@ const htmlAdmin = `<!DOCTYPE html>
           <option value="30">从现在起 30 天</option>
           <option value="90">从现在起 90 天</option>
           <option value="365">从现在起 1 年</option>
-          <option value="custom">自定义到期时间</option>
+          <option value="custom">自定义日期</option>
         </select>
-        <input type="datetime-local" id="editExpiryCustom" style="display:none; margin-top:8px;" />
+        <input type="datetime-local" id="editExpiryCustom" style="display:none; margin-top:8px; width:100%; max-width:100%; min-width:0; box-sizing:border-box; -webkit-appearance:none; appearance:none;" />
         <div class="hint" id="editExpiryHint"></div>
       </div>
       <div class="modal-field">
@@ -2195,7 +2195,8 @@ const htmlIndexTemplate = `<!DOCTYPE html>
     .rand-btn { flex:none; padding:0 14px; border-radius:var(--radius-md); cursor:pointer; font-size:14px; font-weight:550; color:var(--text-main); background:transparent; border:1px solid var(--input-border); }
     .check-row { display:flex; align-items:center; gap:8px; font-size:14px; color:var(--text-main); cursor:pointer; padding:11px 0; }
     .check-row input { width:18px; height:18px; flex:none; }
-    input[type="datetime-local"], input[type="number"] { width:100%; padding:11px 12px; border-radius:var(--radius-md); border:1px solid var(--input-border); background:var(--input-bg); color:var(--text-main); outline:none; box-sizing:border-box; }
+    input[type="datetime-local"], input[type="number"] { width:100%; max-width:100%; min-width:0; padding:11px 12px; border-radius:var(--radius-md); border:1px solid var(--input-border); background:var(--input-bg); color:var(--text-main); outline:none; box-sizing:border-box; -webkit-appearance:none; appearance:none; }
+    #expiryCustomField { min-width:0; }
     /* 页面锁死不滚动（背景光晕层 inset:-80px 会撑宽页面）；内容超高时只在卡片内滚 */
     html, body { height: 100%; overflow: hidden; }
     .page { height: 100dvh; height: 100svh; min-height: 0; overflow: clip; }
@@ -2244,7 +2245,7 @@ const htmlIndexTemplate = `<!DOCTYPE html>
                 <option value="30">30 天</option>
                 <option value="90">90 天</option>
                 <option value="365">1 年</option>
-                <option value="custom">自定义到期</option>
+                <option value="custom">自定义日期</option>
               </select>
             </div>
           </div>
@@ -2526,7 +2527,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.1.1";
+const WORKER_VERSION = "2.1.2";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
