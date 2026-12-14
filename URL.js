@@ -1539,7 +1539,6 @@ const htmlAdmin = `<!DOCTYPE html>
       document.getElementById("adminContent").style.display = "none";
       document.getElementById("loginOverlay").style.display = "flex";
       if (message) document.getElementById("loginError").textContent = message;
-      document.getElementById("adminPassword").focus();
     }
     function sessionExpired() {
       window.location.href = "/";
@@ -2542,7 +2541,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.2.1";
+const WORKER_VERSION = "2.2.2";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
