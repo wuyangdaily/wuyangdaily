@@ -2190,6 +2190,7 @@ const htmlIndexTemplate = `<!DOCTYPE html>
       background: transparent; border: 1px solid var(--input-border);
     }
     .captcha-error { font-size: 12px; color: #ef4444; margin-top: 4px; display: none; }
+    .captcha-wrapper { height: 65px; min-height: 65px; overflow: hidden; }
     .pw-row { display:flex; gap:8px; }
     .pw-row input { flex:1; min-width:0; }
     .rand-btn { flex:none; padding:0 14px; border-radius:var(--radius-md); cursor:pointer; font-size:14px; font-weight:550; color:var(--text-main); background:transparent; border:1px solid var(--input-border); }
@@ -2322,7 +2323,7 @@ const htmlIndexTemplate = `<!DOCTYPE html>
       }
     }
     function initCaptcha() {
-      if (!INDEX_CONFIG.captchaEnabled) { setBtnEnabled(true); return; }
+      if (!INDEX_CONFIG.captchaEnabled) { document.getElementById("captcha-container").style.display = "none"; setBtnEnabled(true); return; }
       setBtnEnabled(false);
       if (!INDEX_CONFIG.siteKey) {
         showCaptchaError("人机验证未配置（缺少站点密钥），暂时无法生成");
@@ -2528,7 +2529,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.1.6";
+const WORKER_VERSION = "2.1.7";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
