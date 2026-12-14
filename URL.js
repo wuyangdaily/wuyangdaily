@@ -1478,8 +1478,7 @@ const htmlAdmin = `<!DOCTYPE html>
       try {
         await fetch(apiBase + "/logout", { method: "POST", credentials: "same-origin", cache: "no-store" });
       } catch (e) {}
-      document.getElementById("linkContent").innerHTML = "";
-      showLogin("");
+      window.location.href = "/";
     }
     async function attemptLogin(ev) {
       ev.preventDefault();
@@ -2172,7 +2171,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.0.0";
+const WORKER_VERSION = "2.0.1";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
