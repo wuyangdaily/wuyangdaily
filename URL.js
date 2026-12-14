@@ -248,12 +248,31 @@ function randomHex(bytes) {
   return Array.from(arr).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function createAdminSession(cfg) {
+async function createAdminSession(cfg, existingNonce) {
   const exp = Date.now() + ADMIN_SESSION_TTL_MS;
-  const nonce = base64UrlEncode(crypto.getRandomValues(new Uint8Array(18)));
+  const nonce = existingNonce || base64UrlEncode(crypto.getRandomValues(new Uint8Array(18)));
   const payload = "v1." + exp + "." + nonce;
   const sig = base64UrlEncode(await hmacSha256(cfg.sessionSecret, payload));
-  return payload + "." + sig;
+  return { token: payload + "." + sig, exp, nonce };
+}
+
+// 有操作就续期：每次已登录的管理 API 请求都把会话延长一个 TTL（闲置满 TTL 才过期）
+async function renewSession(cfg, session) {
+  const { token, exp } = await createAdminSession(cfg, session.nonce);
+  return {
+    exp,
+    headers: {
+      "Set-Cookie": sessionCookie(token),
+      "X-Session-Expires-At": String(exp),
+    },
+  };
+}
+
+async function withRenewedSession(cfg, session, response) {
+  const { headers } = await renewSession(cfg, session);
+  const renewed = new Response(response.body, response);
+  for (const [k, v] of Object.entries(headers)) renewed.headers.set(k, v);
+  return renewed;
 }
 
 function getCookie(request, name) {
@@ -1334,6 +1353,35 @@ const htmlAdmin = `<!DOCTYPE html>
     function sessionExpired() {
       window.location.href = "/";
     }
+    var sessionExpiresAt = 0;
+    var sessionTimer = null;
+    var lastRenewCheck = 0;
+    function armSessionTimer(exp) {
+      if (exp) sessionExpiresAt = exp;
+      if (sessionTimer) clearTimeout(sessionTimer);
+      if (!sessionExpiresAt) return;
+      var delay = Math.max(0, sessionExpiresAt - Date.now());
+      sessionTimer = setTimeout(sessionExpired, delay + 500);
+    }
+    function noteSessionResponse(res) {
+      var exp = Number(res.headers.get("X-Session-Expires-At"));
+      if (exp) armSessionTimer(exp);
+    }
+    function onUserActivity() {
+      // 页面内有操作且临近过期时，主动续期一次（节流 60 秒）
+      if (!sessionExpiresAt) return;
+      if (document.getElementById("adminContent").style.display === "none") return;
+      var now = Date.now();
+      if (sessionExpiresAt - now > 10 * 60 * 1000) return;
+      if (now - lastRenewCheck < 60000) return;
+      lastRenewCheck = now;
+      fetch(apiBase + "/session", { credentials: "same-origin", cache: "no-store" })
+        .then(function (res) {
+          if (res.status === 401) { sessionExpired(); return; }
+          noteSessionResponse(res);
+        })
+        .catch(function () {});
+    }
     function showAdminPanel() {
       document.getElementById("loginOverlay").style.display = "none";
       document.getElementById("adminContent").style.display = "block";
@@ -1368,6 +1416,7 @@ const htmlAdmin = `<!DOCTYPE html>
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body)
         });
+        noteSessionResponse(resp);
         if (resp.status === 401) { closeEditModal(); sessionExpired(); return; }
         var data = await resp.json().catch(function () { return {}; });
         if (!resp.ok) { alert("编辑失败：" + (data.error || "未知错误")); return; }
@@ -1392,6 +1441,7 @@ const htmlAdmin = `<!DOCTYPE html>
         var qs = new URLSearchParams({ page: String(p), size: String(state.size), sort: state.sort });
         if (state.q) qs.set("q", state.q);
         var res = await fetch(apiBase + "/all?" + qs.toString(), { credentials: "same-origin", cache: "no-store" });
+        noteSessionResponse(res);
         if (res.status === 401) { sessionExpired(); return; }
         if (!res.ok) { alert("加载失败"); return; }
         var data = await res.json();
@@ -1464,6 +1514,7 @@ const htmlAdmin = `<!DOCTYPE html>
         var res = await fetch(apiBase + "/delete/" + encodeURIComponent(name), {
           method: "POST", credentials: "same-origin", cache: "no-store"
         });
+        noteSessionResponse(res);
         if (res.status === 401) { sessionExpired(); return; }
         if (!res.ok) {
           var data = await res.json().catch(function () { return {}; });
@@ -1501,6 +1552,7 @@ const htmlAdmin = `<!DOCTYPE html>
         if (res.ok && data.success) {
           pwdInput.value = "";
           document.getElementById("loginError").textContent = "";
+          armSessionTimer(Number(data.expiresAt) || (Date.now() + (Number(data.expiresIn) || 3600000)));
           showAdminPanel();
         } else {
           document.getElementById("loginError").textContent = data.error || "密码错误";
@@ -1531,6 +1583,9 @@ const htmlAdmin = `<!DOCTYPE html>
     document.addEventListener("keydown", function (e) {
       if (e.key === "Escape") { closeEditModal(); closeQrModal(); }
     });
+    ["click", "keydown", "touchstart"].forEach(function (ev) {
+      document.addEventListener(ev, onUserActivity, { passive: true });
+    });
     document.getElementById("loginForm").addEventListener("submit", attemptLogin);
     document.getElementById("saveEditBtn").addEventListener("click", saveEdit);
     document.getElementById("qrDownloadBtn").addEventListener("click", downloadQr);
@@ -1539,7 +1594,12 @@ const htmlAdmin = `<!DOCTYPE html>
     (async function init() {
       try {
         var res = await fetch(apiBase + "/session", { credentials: "same-origin", cache: "no-store" });
-        if (res.ok) { showAdminPanel(); return; }
+        if (res.ok) {
+          var data = await res.json().catch(function () { return {}; });
+          armSessionTimer(Number(data.expiresAt) || 0);
+          showAdminPanel();
+          return;
+        }
       } catch (e) {}
       showLogin("");
     })();
@@ -2174,7 +2234,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.0.2";
+const WORKER_VERSION = "2.0.3";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
@@ -2611,10 +2671,10 @@ Disallow: /
         return jsonError("密码错误", 401);
       }
       clearRateLimit(rateKey);
-      const token = await createAdminSession(cfg);
+      const created = await createAdminSession(cfg);
       return jsonResponse(
-        { success: true, expiresIn: ADMIN_SESSION_TTL_MS },
-        200, { "Set-Cookie": sessionCookie(token) }
+        { success: true, expiresIn: ADMIN_SESSION_TTL_MS, expiresAt: created.exp },
+        200, { "Set-Cookie": sessionCookie(created.token), "X-Session-Expires-At": String(created.exp) }
       );
     }
 
@@ -2635,12 +2695,14 @@ Disallow: /
 
     if (action === "session") {
       if (request.method !== "GET") return jsonError("Method Not Allowed", 405, { "Allow": "GET" });
-      return jsonResponse({ success: true, expiresAt: session.exp, version: WORKER_VERSION });
+      const renewed = await renewSession(cfg, session);
+      return jsonResponse(
+        { success: true, expiresAt: renewed.exp, version: WORKER_VERSION }, 200, renewed.headers);
     }
 
     if (action === "all") {
       if (request.method !== "GET") return jsonError("Method Not Allowed", 405, { "Allow": "GET" });
-      return handleAdminList(cfg, env, request, url);
+      return withRenewedSession(cfg, session, await handleAdminList(cfg, env, request, url));
     }
 
     if (action.startsWith("delete/") || action.startsWith("edit/")) {
@@ -2660,9 +2722,9 @@ Disallow: /
       try { key = decodeURIComponent(action.slice(isDelete ? 7 : 5)); } catch {
         return jsonError("Bad Request", 400);
       }
-      return isDelete
-        ? handleAdminDelete(cfg, env, request, key)
-        : handleAdminEdit(cfg, env, request, key);
+      return withRenewedSession(cfg, session, isDelete
+        ? await handleAdminDelete(cfg, env, request, key)
+        : await handleAdminEdit(cfg, env, request, key));
     }
 
     return jsonError("Not Found", 404);
