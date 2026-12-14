@@ -1271,7 +1271,7 @@ const htmlAdmin = `<!DOCTYPE html>
     var itemsByName = {};
     var qrCurrent = { name: "", svg: "" };
 
-    var state = { page: 1, size: 10, sort: "name", q: "", total: 0, totalPages: 1, loading: false, pendingPage: null, gone: {}, selected: {} };
+    var state = { page: 1, size: 50, sort: "name", q: "", total: 0, totalPages: 1, loading: false, pendingPage: null, gone: {}, selected: {} };
     try {
       var savedGone = JSON.parse(localStorage.getItem("url_admin_gone") || "{}");
       var nowG = Date.now();
@@ -1322,7 +1322,8 @@ const htmlAdmin = `<!DOCTYPE html>
         var name = escapeHtml(item.name);
         var url = escapeHtml(item.value || "");
         var expired = item.expiresAt && item.expiresAt <= now;
-        var suffixCell = '<a href="/' + name + '" target="_blank" rel="noopener noreferrer">/' + name + "</a>";
+        var deadStyle = item.deadStatus ? ' style="text-decoration:line-through; color:var(--text-muted);"' : "";
+        var suffixCell = '<a href="/' + name + '" target="_blank" rel="noopener noreferrer"' + deadStyle + '>/' + name + "</a>";
         if (item.hasPassword) {
           suffixCell += ' <span class="badge badge-lock" title="访问密码">'
             + (item.password ? escapeHtml(item.password) : "旧链接") + "</span>";
@@ -1332,7 +1333,7 @@ const htmlAdmin = `<!DOCTYPE html>
         if (item.autoDelete) suffixCell += ' <span class="badge badge-auto">过期自动删除</span>';
         var urlCell = item.missing
           ? '<span style="color: var(--text-muted);">（读取不到，可能刚创建或已被删除）</span>'
-          : (url ? '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + url + "</a>" : '<span style="color: var(--text-muted);">（空）</span>');
+          : (url ? '<a href="' + url + '" target="_blank" rel="noopener noreferrer"' + deadStyle + '>' + url + "</a>" : '<span style="color: var(--text-muted);">（空）</span>');
         var timeCell = '<span class="time-main">' + escapeHtml(formatTime(item.createdAt)) + "</span>";
         if (item.expiresAt) {
           timeCell += '<span class="sub-text time-expire">' + escapeHtml(formatTime(item.expiresAt)) + "</span>";
@@ -2541,7 +2542,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.1.16";
+const WORKER_VERSION = "2.2.0";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
@@ -2847,11 +2848,7 @@ async function handleAdminImport(cfg, env, request) {
   return jsonResponse({ success: true, imported, skipped });
 }
 
-async function handleAdminCheckLinks(cfg, env, request) {
-  let body;
-  try { body = await readJsonBody(request); } catch (e) { return bodyErrorResponse(e); }
-  const keys = isPlainObject(body) && Array.isArray(body.keys) ? body.keys.slice(0, 100) : null;
-  if (!keys || !keys.length) return jsonError("没有要检测的链接", 400);
+async function checkLinkKeys(cfg, env, keys) {
   const results = {};
   let ptr = 0;
   async function worker() {
@@ -2893,6 +2890,15 @@ async function handleAdminCheckLinks(cfg, env, request) {
   }
   await Promise.all(Array.from({ length: Math.min(8, keys.length) }, () => worker()));
   invalidateAdminListCache();
+  return results;
+}
+
+async function handleAdminCheckLinks(cfg, env, request) {
+  let body;
+  try { body = await readJsonBody(request); } catch (e) { return bodyErrorResponse(e); }
+  const keys = isPlainObject(body) && Array.isArray(body.keys) ? body.keys.slice(0, 100) : null;
+  if (!keys || !keys.length) return jsonError("没有要检测的链接", 400);
+  const results = await checkLinkKeys(cfg, env, keys);
   return jsonResponse({ success: true, results });
 }
 
@@ -3350,6 +3356,13 @@ Disallow: /
 }
 
 export default {
+  // Cron Trigger（每天一次）：自动检测全部链接的死链状态，写回元数据徽标
+  async scheduled(event, env, ctx) {
+    const cfg = buildConfig(env);
+    const items = await buildAdminIndex(env);
+    const keys = items.map((it) => it.name).slice(0, 500);
+    if (keys.length) await checkLinkKeys(cfg, env, keys);
+  },
   async fetch(request, env, ctx) {
     try {
       return await handleRequest(request, env, ctx);
