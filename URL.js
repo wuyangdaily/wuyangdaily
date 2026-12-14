@@ -2231,7 +2231,7 @@ const htmlIndexTemplate = `<!DOCTYPE html>
         <div class="card-header">
           <div class="title-row">
             <h1>短链接生成</h1>
-            <span class="badge">LIQUID GLASS UI</span>
+            <a class="badge" id="adminBadge" href="/admin" style="text-decoration:none; cursor:pointer;">LIQUID GLASS UI</a>
           </div>
         </div>
 
@@ -2519,6 +2519,7 @@ const htmlIndexTemplate = `<!DOCTYPE html>
       setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
     }
 
+    if (INDEX_CONFIG.adminPath) document.getElementById("adminBadge").href = INDEX_CONFIG.adminPath;
     document.getElementById("createForm").addEventListener("submit", onSubmit);
     document.getElementById("copyBtn").addEventListener("click", copyResult);
     document.getElementById("qrDownloadBtn").addEventListener("click", downloadQr);
@@ -2529,9 +2530,9 @@ const htmlIndexTemplate = `<!DOCTYPE html>
 
 const __indexHtmlCache = { signature: "", html: "" };
 function renderIndexHtml(cfg) {
-  const signature = (cfg.captchaEnabled ? "1" : "0") + "|" + cfg.turnstileSiteKey;
+  const signature = (cfg.captchaEnabled ? "1" : "0") + "|" + cfg.turnstileSiteKey + "|" + cfg.adminBase;
   if (__indexHtmlCache.signature === signature) return __indexHtmlCache.html;
-  const configJson = JSON.stringify({ captchaEnabled: cfg.captchaEnabled, siteKey: cfg.turnstileSiteKey })
+  const configJson = JSON.stringify({ captchaEnabled: cfg.captchaEnabled, siteKey: cfg.turnstileSiteKey, adminPath: cfg.adminBase })
     .replaceAll("<", "\\u003c");
   const html = htmlIndexTemplate.replace("/*__INDEX_CONFIG__*/null", configJson);
   __indexHtmlCache.signature = signature;
@@ -2540,7 +2541,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.1.15";
+const WORKER_VERSION = "2.1.16";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
