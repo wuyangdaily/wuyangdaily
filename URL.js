@@ -1081,7 +1081,7 @@ const htmlAdmin = `<!DOCTYPE html>
       .badge-lock { background:rgba(245,158,11,.16); color:#b45309; border-color:rgba(245,158,11,.45); overflow-wrap:anywhere; }
       td.clicks { text-align:center; white-space:nowrap; }
       html, body { overflow-x: hidden; }
-      @media (max-width:720px) { input, select, textarea { font-size: 16px; } }
+      @media (max-width:720px) { input, select, textarea { font-size: 16px !important; } }
       /* 后缀列（PC/移动端统一）：徽标靠左，后缀链接靠右 */
       td[data-label="后缀"] { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
       td[data-label="后缀"] .badge { order:1; }
@@ -1977,12 +1977,12 @@ const htmlIndexTemplate = `<!DOCTYPE html>
   
     /* 新增：有效期/密码/二维码 */
     select {
-      width: 100%; padding: 11px 12px; font-size: 14px; border-radius: var(--radius-md);
+      width: 100%; padding: 11px 12px; font-size: 16px; border-radius: var(--radius-md);
       border: 1px solid var(--input-border); background: var(--input-bg); color: var(--text-main); outline: none;
     }
     select:focus { border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary-border), 0 0 0 6px var(--input-focus-ring); }
     input[type="password"] {
-      width: 100%; padding: 11px 12px; font-size: 14px; border-radius: var(--radius-md);
+      width: 100%; padding: 11px 12px; font-size: 16px; border-radius: var(--radius-md);
       border: 1px solid var(--input-border); background: var(--input-bg); color: var(--text-main); outline: none;
     }
     input[type="password"]:focus { border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary-border), 0 0 0 6px var(--input-focus-ring); }
@@ -2000,7 +2000,7 @@ const htmlIndexTemplate = `<!DOCTYPE html>
     /* 页面锁死不滚动（背景光晕层 inset:-80px 会撑宽页面）；内容超高时只在卡片内滚 */
     html, body { height: 100%; overflow: hidden; }
     .page { height: 100dvh; height: 100svh; min-height: 0; overflow: clip; }
-    input, select, textarea { font-size: 16px; }
+    input, select, textarea { font-size: 16px !important; }
     .shell { min-height: 0; }
     .shell .brand { flex: none; }
     .shell .card { max-height: calc(100% - 40px); overflow-y: auto; }
@@ -2260,7 +2260,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.0.12";
+const WORKER_VERSION = "2.0.13";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
