@@ -1996,9 +1996,12 @@ const htmlIndexTemplate = `<!DOCTYPE html>
       background: transparent; border: 1px solid var(--input-border);
     }
     .captcha-error { font-size: 12px; color: #ef4444; margin-top: 4px; display: none; }
-    /* 禁止横向拖动/滚动（背景光晕层 inset:-80px 会撑宽页面） */
-    html, body { overflow-x: hidden; }
-    .page { overflow-x: clip; }
+    /* 页面锁死不滚动（背景光晕层 inset:-80px 会撑宽页面）；内容超高时只在卡片内滚 */
+    html, body { height: 100%; overflow: hidden; }
+    .page { height: 100dvh; min-height: 0; overflow: clip; }
+    .shell { min-height: 0; }
+    .shell .brand { flex: none; }
+    .shell .card { max-height: calc(100% - 40px); overflow-y: auto; }
     /* 品牌行贴在卡片正上方，与卡片同宽左对齐 */
     .shell { flex-direction: column; }
     .shell .brand { width: 100%; max-width: 520px; margin: 0 0 14px; }
@@ -2255,7 +2258,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.0.10";
+const WORKER_VERSION = "2.0.11";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
