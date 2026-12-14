@@ -1080,12 +1080,10 @@ const htmlAdmin = `<!DOCTYPE html>
       .badge-expired { background:rgba(239,68,68,.14); color:#dc2626; border-color:rgba(239,68,68,.4); }
       .badge-lock { background:rgba(245,158,11,.16); color:#b45309; border-color:rgba(245,158,11,.45); overflow-wrap:anywhere; }
       td.clicks { text-align:center; white-space:nowrap; }
-      @media (max-width:720px) {
-        /* 后缀行：标签+徽标靠左，后缀链接靠右 */
-        td[data-label="后缀"] { justify-content:flex-start; flex-wrap:wrap; }
-        td[data-label="后缀"] .badge { order:1; }
-        td[data-label="后缀"] a { order:2; margin-left:auto; text-align:right; }
-      }
+      /* 后缀列（PC/移动端统一）：徽标靠左，后缀链接靠右 */
+      td[data-label="后缀"] { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+      td[data-label="后缀"] .badge { order:1; }
+      td[data-label="后缀"] a { order:2; margin-left:auto; text-align:right; }
       .modal-field select { width:100%; padding:10px 12px; border-radius:var(--radius-md); border:1px solid var(--input-border); background:var(--input-bg); color:var(--text-main); }
       .modal-field .hint { margin-top:5px; font-size:12px; color:var(--text-muted); }
       .check-row { display:flex; align-items:center; gap:8px; font-size:13px; color:var(--text-sub); }
@@ -2250,7 +2248,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.0.7";
+const WORKER_VERSION = "2.0.8";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
