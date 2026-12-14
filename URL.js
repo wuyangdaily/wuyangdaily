@@ -1080,6 +1080,7 @@ const htmlAdmin = `<!DOCTYPE html>
       .badge-expired { background:rgba(239,68,68,.14); color:#dc2626; border-color:rgba(239,68,68,.4); }
       .badge-lock { background:rgba(245,158,11,.16); color:#b45309; border-color:rgba(245,158,11,.45); overflow-wrap:anywhere; }
       td.clicks { text-align:center; white-space:nowrap; }
+      html, body { overflow-x: hidden; }
       /* 后缀列（PC/移动端统一）：徽标靠左，后缀链接靠右 */
       td[data-label="后缀"] { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
       td[data-label="后缀"] .badge { order:1; }
@@ -1995,6 +1996,9 @@ const htmlIndexTemplate = `<!DOCTYPE html>
       background: transparent; border: 1px solid var(--input-border);
     }
     .captcha-error { font-size: 12px; color: #ef4444; margin-top: 4px; display: none; }
+    /* 禁止横向拖动/滚动（背景光晕层 inset:-80px 会撑宽页面） */
+    html, body { overflow-x: hidden; }
+    .page { overflow-x: clip; }
     /* 品牌行贴在卡片正上方，与卡片同宽左对齐 */
     .shell { flex-direction: column; }
     .shell .brand { width: 100%; max-width: 520px; margin: 0 0 14px; }
@@ -2251,7 +2255,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.0.9";
+const WORKER_VERSION = "2.0.10";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
