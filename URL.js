@@ -616,7 +616,7 @@ function htmlMessagePage(title, bodyHtml, status = 404) {
 <head>
 <meta charset="UTF-8">
 <title>${escapeHtmlText(title)}</title>
-<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no,viewport-fit=cover">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <style>
   body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif; background:radial-gradient(circle at top left,#e0f2fe 0,#f3f4f6 40%,#e5e7eb 100%); color:#0f172a; }
@@ -669,7 +669,7 @@ const htmlAdmin = `<!DOCTYPE html>
 <head>
     <meta charset="UTF-8">
     <title>短链接管理后台</title>
-    <meta name="viewport" content="width=device-width,initial-scale=1.0">
+    <meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no,viewport-fit=cover">
     <link rel="icon" href="/favicon.svg" type="image/svg+xml">
     <style>
       :root {
@@ -1821,7 +1821,7 @@ const htmlIndexTemplate = `<!DOCTYPE html>
 <head>
   <meta charset="UTF-8">
   <title>短链接生成</title>
-  <meta name="viewport" content="width=device-width,initial-scale=1.0">
+  <meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no,viewport-fit=cover">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <style>
     :root {
@@ -2528,7 +2528,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.1.5";
+const WORKER_VERSION = "2.1.6";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
