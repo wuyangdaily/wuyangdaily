@@ -2272,7 +2272,7 @@ const htmlIndexTemplate = `<!DOCTYPE html>
               <label for="maxVisits">最大访问次数（可选）</label>
               <input type="number" id="maxVisits" placeholder="留空不限" min="1" max="1000000" />
             </div>
-            <div class="field" id="autoDeleteField" style="display:none;">
+            <div class="field" id="autoDeleteField" style="visibility:hidden; pointer-events:none;">
               <label>&nbsp;</label>
               <label class="check-row"><input type="checkbox" id="autoDelete" /> 过期自动删除</label>
             </div>
@@ -2360,7 +2360,7 @@ const htmlIndexTemplate = `<!DOCTYPE html>
     function onExpiryChange() {
       var v = document.getElementById("expiry").value;
       document.getElementById("expiryCustomField").style.display = v === "custom" ? "block" : "none";
-      document.getElementById("autoDeleteField").style.display = v !== "0" ? "block" : "none";
+      var adf = document.getElementById("autoDeleteField"); adf.style.visibility = v !== "0" ? "visible" : "hidden"; adf.style.pointerEvents = v !== "0" ? "auto" : "none";
       if (v === "0") document.getElementById("autoDelete").checked = false;
     }
     function randomPassword() {
@@ -2534,7 +2534,7 @@ function renderIndexHtml(cfg) {
 }
 
 // ==================== 业务处理 ====================
-const WORKER_VERSION = "2.1.12";
+const WORKER_VERSION = "2.1.13";
 
 async function verifyTurnstile(cfg, request, token) {
   if (!cfg.turnstileSecretKey) return { error: "验证码服务未配置", status: 500 };
