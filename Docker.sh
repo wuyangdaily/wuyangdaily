@@ -6116,7 +6116,6 @@ cat << 'EOF' > $TARGET_PATH
 GREEN='\033[1;32m'; CYAN='\033[1;96m'; YELLOW='\033[1;33m'; RED='\033[1;31m'; RESET='\033[0m'
 
 # 容器状态
-# 容器状态翻译（与主脚本 localize_time_ago + format_container_status 同一份逻辑）
 localize_time_ago() {
     local s="$1"
     s="${s//seconds ago/秒前}"
@@ -6159,7 +6158,7 @@ USER_NAME=$(whoami)
 HOSTNAME=$(hostname)
 OS_VER=$(grep "PRETTY_NAME" /etc/os-release | cut -d '"' -f2)
 KERNEL_VER=$(uname -r)
-ISP_INFO=$(curl -s -m 2 ipinfo.io/org 2>/dev/null || true)
+ISP_INFO=$(curl -s -m 2 ipinfo.io/org)
 TCP_TOTAL=$(ss -ant --no-header | wc -l)
 UDP_SOCKETS=$(ss -uan | tail -n +2 | wc -l)
 TOTAL_PROCESSES=$(ps -e --no-headers | wc -l)
@@ -6197,12 +6196,39 @@ case "$WEEKDAY_NUM" in
 esac
 
 # CPU 内存与磁盘
-MEM_INFO=$(free -m | awk '/^Mem:|^内存：/{total=$2; used=$2-$4-$6; printf "%dM / %.2fG (%.2f%%)", used, total/1024, used*100/total}')
-DISK_INFO=$(df -h / | awk 'NR==2 {gsub(/G/,"",$3); gsub(/G/,"",$2); gsub(/%/,"",$5); printf "%.2fG / %.2fG (%.1f%%)", $3, $2, $5}')
-DISK_PERCENT=$(df / | awk 'NR==2 {print $5}' | sed 's/%//')
-UPTIME=$(awk -F. '{run_days=int($1 / 86400);run_hours=int(($1 % 86400) / 3600);run_minutes=int(($1 % 3600) / 60); if (run_days > 0) printf("%d天 ", run_days); if (run_hours > 0) printf("%d时 ", run_hours); printf("%d分\n", run_minutes)}' /proc/uptime)
+MEM_INFO=$(awk '/^MemTotal:/{mtotal=$2} /^MemFree:/{mfree=$2} /^Buffers:/{buffers=$2} /^Cached:/{cached=$2} /^SReclaimable:/{sreclaimable=$2} /^Shmem:/{shmem=$2} END{if (mtotal>0) {diff=mfree+cached+sreclaimable+buffers; if (mtotal>=diff) used=mtotal-diff; else used=mtotal-mfree; used+=shmem; printf "%dM / %.2fG (%.2f%%)", used/1024+0.5, mtotal/1048576, used*100/mtotal}}' /proc/meminfo)
+[ -z "$MEM_INFO" ] && MEM_INFO=$(free -m | awk '/^Mem:|^内存：/{total=$2; used=$2-$4-$6+$5; printf "%dM / %.2fG (%.2f%%)", used, total/1024, used*100/total}')
+DISK_RAW=$(
+    if command -v findmnt >/dev/null 2>&1; then
+        findmnt -rn -o SOURCE,TARGET,FSTYPE,OPTIONS | while read -r src target fstype opts; do
+            if [ "$target" != "/" ]; then
+                case "$target" in
+                    /tmp*|/var/tmp*|/dev*|/run*|/var/lib/containers*|/var/lib/docker*|/proc*|/sys*|/etc/resolv.conf*|/etc/host*|/nix/store*) continue ;;
+                esac
+                if [ "$fstype" = "autofs" ]; then
+                    case "$src" in /dev/*) ;; *) continue ;; esac
+                fi
+                if [ "$fstype" != "fuseblk" ]; then
+                    case "$fstype" in
+                        tmpfs*|devtmpfs*|udev*|nfs*|cifs*|smb*|vboxsf*|9p*|fuse*|overlay*|proc*|devpts*|sysfs*|cgroup*|mqueue*|hugetlbfs*|debugfs*|binfmt_misc*|securityfs*) continue ;;
+                    esac
+                fi
+                case "$opts" in *remote*|*network*) continue ;; esac
+                case "$src" in /dev/loop*) continue ;; esac
+            fi
+            dev=${src%%\[*}
+            if [ "$fstype" = "zfs" ]; then dev=${dev%%/*}; fi
+            df -B1 -P "$target" 2>/dev/null | awk -v dev="$dev" 'NR==2{print dev, $2, $3}'
+        done
+    else
+        df -B1 -P / | awk 'NR==2{print $1, $2, $3}'
+    fi | awk '{if (!($1 in total) || $2 > total[$1]) {total[$1]=$2; used[$1]=$3}} END{for (d in total) {t+=total[d]; u+=used[d]} print u+0, t+0}'
+)
+DISK_INFO=$(echo "$DISK_RAW" | awk '{if ($2>0) printf "%.2fG / %.2fG (%.1f%%)", $1/1073741824, $2/1073741824, $1*100/$2; else printf "未知"}')
+DISK_PERCENT=$(echo "$DISK_RAW" | awk '{if ($2>0) printf "%d", $1*100/$2; else print 0}')
+UPTIME=$(cat /proc/uptime | awk -F. '{run_days=int($1 / 86400);run_hours=int(($1 % 86400) / 3600);run_minutes=int(($1 % 3600) / 60); if (run_days > 0) printf("%d天 ", run_days); if (run_hours > 0) printf("%d时 ", run_hours); printf("%d分\n", run_minutes)}')
 LAST_UPDATE=$(stat -c %y /var/log/apt/history.log 2>/dev/null | cut -d '.' -f1 || echo "Unknown")
-CPU_USAGE=$(LANG=C top -bn1 | awk -F',' '/Cpu\(s\)/ {for(i=1;i<=NF;i++){if($i ~ /id/){gsub(/[^0-9.]/,"",$i); idle=$i}} printf "%.2f%%", 100 - idle}')
+CPU_USAGE=$(LANG=C top -bn2 -d 0.5 | awk -F',' '/Cpu\(s\)/ {for(i=1;i<=NF;i++){if($i ~ /id/){gsub(/[^0-9.]/,"",$i); idle=$i}}} END{if (idle=="") idle=100; printf "%.2f%%", 100 - idle}')
 
 # Docker 详细状态与容器分类
 if command -v docker &> /dev/null; then
@@ -6274,6 +6300,7 @@ echo -e "${CYAN}------------------------------------------------------------${RE
 
 # Docker 统计
 echo -e "${YELLOW}🐳 Docker 状态:${RESET} ${D_STATUS}"
+if command -v docker &> /dev/null; then
 running_list=$(docker ps --format "{{.Names}}\t{{.Status}}" | sort)
 if [ -n "$running_list" ]; then
     echo "$running_list" | while IFS=$'\t' read -r name uptime; do
@@ -6287,6 +6314,7 @@ if [ -n "$exited_list" ]; then
         chinese_status=$(fmt_docker_status "$status")
         printf "  ${RED}●${RESET} %-20s ${RED}%s${RESET}\n" "$name" "$chinese_status"
     done
+fi
 fi
 
 # 最近登录记录
