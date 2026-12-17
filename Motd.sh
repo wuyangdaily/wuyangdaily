@@ -171,10 +171,38 @@ case "$WEEKDAY_NUM" in
   7) WEEKDAY="星期日" ;; *) WEEKDAY="未知" ;;
 esac
 
-# CPU 内存与磁盘
-MEM_INFO=$(free -m | awk '/^Mem:|^内存：/{total=$2; used=$2-$4-$6; printf "%dM / %.2fG (%.2f%%)", used, total/1024, used*100/total}')
-DISK_INFO=$(df -h / | awk 'NR==2 {gsub(/G/,"",$3); gsub(/G/,"",$2); gsub(/%/,"",$5); printf "%.2fG / %.2fG (%.1f%%)", $3, $2, $5}')
-DISK_PERCENT=$(df / | awk 'NR==2 {print $5}' | sed 's/%//')
+# CPU 内存与磁盘（与 Lite-agent 一致的口径）
+# 内存：htop 口径 used = MemTotal-MemFree-Cached-SReclaimable-Buffers+Shmem
+MEM_INFO=$(awk '/^MemTotal:/{total=$2} /^MemFree:/{free=$2} /^Buffers:/{buffers=$2} /^Cached:/{cached=$2} /^SReclaimable:/{sreclaimable=$2} /^Shmem:/{shmem=$2} END{diff=free+cached+sreclaimable+buffers; used=(total>=diff ? total-diff : total-free)+shmem; printf "%dM / %.2fG (%.2f%%)", used/1024+0.5, total/1048576, used*100/total}' /proc/meminfo)
+# 磁盘：所有物理分区按设备去重后相加，百分比为 used/total
+DISK_RAW=$(
+    if command -v findmnt >/dev/null 2>&1; then
+        findmnt -rn -o SOURCE,TARGET,FSTYPE,OPTIONS | while read -r src target fstype opts; do
+            if [ "$target" != "/" ]; then
+                case "$target" in
+                    /tmp*|/var/tmp*|/dev*|/run*|/var/lib/containers*|/var/lib/docker*|/proc*|/sys*|/etc/resolv.conf*|/etc/host*|/nix/store*) continue ;;
+                esac
+                if [ "$fstype" = "autofs" ]; then
+                    case "$src" in /dev/*) ;; *) continue ;; esac
+                fi
+                if [ "$fstype" != "fuseblk" ]; then
+                    case "$fstype" in
+                        tmpfs*|devtmpfs*|udev*|nfs*|cifs*|smb*|vboxsf*|9p*|fuse*|overlay*|proc*|devpts*|sysfs*|cgroup*|mqueue*|hugetlbfs*|debugfs*|binfmt_misc*|securityfs*) continue ;;
+                    esac
+                fi
+                case "$opts" in *remote*|*network*) continue ;; esac
+                case "$src" in /dev/loop*) continue ;; esac
+            fi
+            dev=${src%%\[*}
+            if [ "$fstype" = "zfs" ]; then dev=${dev%%/*}; fi
+            df -B1 -P "$target" 2>/dev/null | awk -v dev="$dev" 'NR==2{print dev, $2, $3}'
+        done
+    else
+        df -B1 -P / | awk 'NR==2{print $1, $2, $3}'
+    fi | awk '{if (!($1 in total) || $2 > total[$1]) {total[$1]=$2; used[$1]=$3}} END{for (d in total) {t+=total[d]; u+=used[d]} print u+0, t+0}'
+)
+DISK_INFO=$(echo "$DISK_RAW" | awk '{if ($2>0) printf "%.2fG / %.2fG (%.1f%%)", $1/1073741824, $2/1073741824, $1*100/$2; else printf "未知"}')
+DISK_PERCENT=$(echo "$DISK_RAW" | awk '{if ($2>0) printf "%d", $1*100/$2; else print 0}')
 UPTIME=$(cat /proc/uptime | awk -F. '{run_days=int($1 / 86400);run_hours=int(($1 % 86400) / 3600);run_minutes=int(($1 % 3600) / 60); if (run_days > 0) printf("%d天 ", run_days); if (run_hours > 0) printf("%d时 ", run_hours); printf("%d分\n", run_minutes)}')
 LAST_UPDATE=$(stat -c %y /var/log/apt/history.log 2>/dev/null | cut -d '.' -f1 || echo "Unknown")
 CPU_USAGE=$(LANG=C top -bn1 | awk -F',' '/Cpu\(s\)/ {for(i=1;i<=NF;i++){if($i ~ /id/){gsub(/[^0-9.]/,"",$i); idle=$i}} printf "%.2f%%", 100 - idle}')
