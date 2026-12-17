@@ -134,7 +134,7 @@ USER_NAME=$(whoami)
 HOSTNAME=$(hostname)
 OS_VER=$(grep "PRETTY_NAME" /etc/os-release | cut -d '"' -f2)
 KERNEL_VER=$(uname -r)
-ISP_INFO=$(curl -s ipinfo.io/org)
+ISP_INFO=$(curl -s -m 2 ipinfo.io/org)
 TCP_TOTAL=$(ss -ant --no-header | wc -l)
 UDP_SOCKETS=$(ss -uan | tail -n +2 | wc -l)
 TOTAL_PROCESSES=$(ps -e --no-headers | wc -l)
@@ -206,7 +206,7 @@ DISK_INFO=$(echo "$DISK_RAW" | awk '{if ($2>0) printf "%.2fG / %.2fG (%.1f%%)", 
 DISK_PERCENT=$(echo "$DISK_RAW" | awk '{if ($2>0) printf "%d", $1*100/$2; else print 0}')
 UPTIME=$(cat /proc/uptime | awk -F. '{run_days=int($1 / 86400);run_hours=int(($1 % 86400) / 3600);run_minutes=int(($1 % 3600) / 60); if (run_days > 0) printf("%d天 ", run_days); if (run_hours > 0) printf("%d时 ", run_hours); printf("%d分\n", run_minutes)}')
 LAST_UPDATE=$(stat -c %y /var/log/apt/history.log 2>/dev/null | cut -d '.' -f1 || echo "Unknown")
-CPU_USAGE=$(LANG=C top -bn1 | awk -F',' '/Cpu\(s\)/ {for(i=1;i<=NF;i++){if($i ~ /id/){gsub(/[^0-9.]/,"",$i); idle=$i}} printf "%.2f%%", 100 - idle}')
+CPU_USAGE=$(LANG=C top -bn2 -d 0.5 | awk -F',' '/Cpu\(s\)/ {for(i=1;i<=NF;i++){if($i ~ /id/){gsub(/[^0-9.]/,"",$i); idle=$i}}} END{if (idle=="") idle=100; printf "%.2f%%", 100 - idle}')
 
 # Docker 详细状态与容器分类
 if command -v docker &> /dev/null; then
@@ -278,6 +278,7 @@ echo -e "${CYAN}------------------------------------------------------------${RE
 
 # Docker 统计
 echo -e "${YELLOW}🐳 Docker 状态:${RESET} ${D_STATUS}"
+if command -v docker &> /dev/null; then
 running_list=$(docker ps --format "{{.Names}}\t{{.Status}}" | sort)
 if [ -n "$running_list" ]; then
     echo "$running_list" | while IFS=$'\t' read -r name uptime; do
@@ -291,6 +292,7 @@ if [ -n "$exited_list" ]; then
         chinese_status=$(fmt_docker_status "$status")
         printf "  ${RED}●${RESET} %-20s ${RED}%s${RESET}\n" "$name" "$chinese_status"
     done
+fi
 fi
 
 # 最近登录记录
