@@ -173,7 +173,8 @@ esac
 
 # CPU 内存与磁盘（与 Lite-agent 一致的口径）
 # 内存：htop 口径 used = MemTotal-MemFree-Cached-SReclaimable-Buffers+Shmem
-MEM_INFO=$(awk '/^MemTotal:/{total=$2} /^MemFree:/{free=$2} /^Buffers:/{buffers=$2} /^Cached:/{cached=$2} /^SReclaimable:/{sreclaimable=$2} /^Shmem:/{shmem=$2} END{diff=free+cached+sreclaimable+buffers; used=(total>=diff ? total-diff : total-free)+shmem; printf "%dM / %.2fG (%.2f%%)", used/1024+0.5, total/1048576, used*100/total}' /proc/meminfo)
+MEM_INFO=$(awk '/^MemTotal:/{mtotal=$2} /^MemFree:/{mfree=$2} /^Buffers:/{buffers=$2} /^Cached:/{cached=$2} /^SReclaimable:/{sreclaimable=$2} /^Shmem:/{shmem=$2} END{if (mtotal>0) {diff=mfree+cached+sreclaimable+buffers; if (mtotal>=diff) used=mtotal-diff; else used=mtotal-mfree; used+=shmem; printf "%dM / %.2fG (%.2f%%)", used/1024+0.5, mtotal/1048576, used*100/mtotal}}' /proc/meminfo)
+[ -z "$MEM_INFO" ] && MEM_INFO=$(free -m | awk '/^Mem:|^内存：/{total=$2; used=$2-$4-$6+$5; printf "%dM / %.2fG (%.2f%%)", used, total/1024, used*100/total}')
 # 磁盘：所有物理分区按设备去重后相加，百分比为 used/total
 DISK_RAW=$(
     if command -v findmnt >/dev/null 2>&1; then
