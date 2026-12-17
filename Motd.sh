@@ -225,8 +225,8 @@ if command -v docker &> /dev/null; then
     HEALTHY=$(docker ps --filter "health=healthy" -q | wc -l)
     UNHEALTHY=$(docker ps --filter "health=unhealthy" -q | wc -l)
 
-    if [ -d "/var/lib/docker" ]; then
-        D_DISK_BYTES=$(du -sb /var/lib/docker 2>/dev/null | awk '{print $1}')
+    if [ -d "/var/lib/docker" ] || [ -d "/var/lib/containerd" ]; then
+        D_DISK_BYTES=$(du -sbx /var/lib/docker /var/lib/containerd 2>/dev/null | awk '{s+=$1} END{print s}')
         if [ -n "$D_DISK_BYTES" ] && [ "$D_DISK_BYTES" -gt 0 ]; then
             D_DISK_GB=$(echo "$D_DISK_BYTES" | awk '{printf "%.2f", $1/1024^3}')
             D_DISK_USAGE="$D_DISK_GB"
