@@ -6116,41 +6116,41 @@ cat << 'EOF' > $TARGET_PATH
 GREEN='\033[1;32m'; CYAN='\033[1;96m'; YELLOW='\033[1;33m'; RED='\033[1;31m'; RESET='\033[0m'
 
 # 容器状态
-localize_time_ago() {
-    local s="$1"
-    s="${s//seconds ago/秒前}"
-    s="${s//minutes ago/分钟前}"
-    s="${s//hours ago/小时前}"
-    s="${s//days ago/天前}"
-    s="${s//weeks ago/周前}"
-    s="${s//months ago/月前}"
-    s="${s//years ago/年前}"
-    echo "$s"
-}
-
-format_container_status() {
-    local status="$1"
-    if [[ "$status" == Up* ]]; then
-        echo "🟢 运行中"
-    elif [[ "$status" == Exited* ]]; then
-        echo "🔴 已停止"
-    elif [[ "$status" == Created* ]]; then
-        status=$(localize_time_ago "${status/Created/已创建}")
-        echo "🟡 $status"
-    elif [[ "$status" == Restarting* ]]; then
-        status=$(localize_time_ago "${status/Restarting/重启中}")
-        echo "🟡 $status"
-    elif [[ "$status" == Paused* ]]; then
-        echo "🟡 已暂停"
-    elif [[ "$status" == Dead* ]]; then
-        echo "🟡 已死亡"
-    else
-        echo "🟡 $status"
-    fi
-}
-
 fmt_docker_status() {
-    format_container_status "$1"
+    local status="$1"
+    status=$(echo "$status" | sed -E 's/\s*\([^)]*\)//g')
+    status=$(echo "$status" | sed -E 's/Up ([0-9]+) seconds?/已运行 \1 秒/')
+    status=$(echo "$status" | sed -E 's/Up About a minute/已运行 1 分钟/')
+    status=$(echo "$status" | sed -E 's/Up ([0-9]+) minutes?/已运行 \1 分钟/')
+    status=$(echo "$status" | sed -E 's/Up About an hour/已运行 1 小时/')
+    status=$(echo "$status" | sed -E 's/Up ([0-9]+) hours?/已运行 \1 小时/')
+    status=$(echo "$status" | sed -E 's/Up ([0-9]+) days?/已运行 \1 天/')
+    status=$(echo "$status" | sed -E 's/Up ([0-9]+) weeks?/已运行 \1 周/')
+    status=$(echo "$status" | sed -E 's/Up ([0-9]+) months?/已运行 \1 月/')
+    status=$(echo "$status" | sed -E 's/Up ([0-9]+) years?/已运行 \1 年/')
+    status=$(echo "$status" | sed -E 's/Exited \(0\)/已停止/')
+    status=$(echo "$status" | sed -E 's/Exited \(([0-9]+)\)/已退出(代码 \1)/')
+    status=$(echo "$status" | sed -E 's/Exited ([0-9]+) seconds? ago/已停止 \1 秒/')
+    status=$(echo "$status" | sed -E 's/Exited About a minute ago/已停止 1 分钟/')
+    status=$(echo "$status" | sed -E 's/Exited ([0-9]+) minutes? ago/已停止 \1 分钟/')
+    status=$(echo "$status" | sed -E 's/Exited About an hour ago/已停止 1 小时/')
+    status=$(echo "$status" | sed -E 's/Exited ([0-9]+) hours? ago/已停止 \1 小时/')
+    status=$(echo "$status" | sed -E 's/Exited ([0-9]+) days? ago/已停止 \1 天/')
+    status=$(echo "$status" | sed -E 's/Exited ([0-9]+) weeks? ago/已停止 \1 周/')
+    status=$(echo "$status" | sed -E 's/Exited ([0-9]+) months? ago/已停止 \1 月/')
+    status=$(echo "$status" | sed -E 's/Exited ([0-9]+) years? ago/已停止 \1 年/')
+    status=$(echo "$status" | sed -E 's/Created/已创建/')
+    if [[ "$status" =~ ^Restarting ]]; then
+        status=$(echo "$status" | sed -E 's/Restarting/重启中/')
+        status=$(echo "$status" | sed -E 's/ seconds? ago/秒前/')
+        status=$(echo "$status" | sed -E 's/ minutes? ago/分钟前/')
+        status=$(echo "$status" | sed -E 's/ hours? ago/小时前/')
+        status=$(echo "$status" | sed -E 's/ days? ago/天前/')
+        status=$(echo "$status" | sed -E 's/ weeks? ago/周前/')
+        status=$(echo "$status" | sed -E 's/ months? ago/月前/')
+        status=$(echo "$status" | sed -E 's/ years? ago/年前/')
+    fi
+    echo "$status"
 }
 
 # 基础信息采集
@@ -6367,7 +6367,7 @@ if command -v last &>/dev/null; then
 elif command -v journalctl &>/dev/null; then
     logs=$(journalctl -u ssh --no-pager -n 50 2>/dev/null | grep "Accepted" | tail -n 3 | tac)
     if [ -n "$logs" ]; then
-        echo "$logs" | while IFS= read -r line; do
+        echo "$logs" | while read line; do
             month_raw=$(echo "$line" | awk '{print $1}')
             day=$(echo "$line" | awk '{print $2}')
             time=$(echo "$line" | awk '{print $3}')
