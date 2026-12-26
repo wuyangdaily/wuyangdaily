@@ -2230,6 +2230,102 @@ batch_containers_operation() {
     done
 }
 
+# 拉取镜像并显示一行进度条：走 Docker API 拿每层下载字节数汇总，原地刷新
+# 成功返回 0；失败返回 1，错误信息放在全局变量 PULL_ERROR
+# API 不可用（无 curl/jq、socket 不通、私有仓库需认证、digest 引用、非终端输出）时
+# 自动退回普通 docker pull，行为与原来一致（只是没有进度条）
+pull_image_with_progress() {
+    local image="$1"
+    PULL_ERROR=""
+
+    # 解析镜像名与标签（冒号在最后一个斜杠之后才是标签，否则是仓库端口）
+    local name="$image" tag="latest"
+    if [[ "$image" == *@* ]]; then
+        name=""  # digest 引用直接走普通 pull
+    elif [[ "${image##*/}" == *:* ]]; then
+        name="${image%:*}"
+        tag="${image##*:}"
+    fi
+
+    local sock=""
+    case "${DOCKER_HOST:-}" in
+        unix://*) sock="${DOCKER_HOST#unix://}" ;;
+        "") sock="/var/run/docker.sock" ;;
+    esac
+
+    if [ -z "$name" ] || [ ! -t 1 ] || [ -z "$sock" ] || [ ! -S "$sock" ] \
+        || ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+        local out
+        if out=$(docker pull "$image" 2>&1); then
+            return 0
+        fi
+        PULL_ERROR="$out"
+        return 1
+    fi
+
+    local -A layer_cur=() layer_tot=()
+    local shown=0 last_pct=-1 got_data=0 api_error=""
+    local status id cur tot err
+    while IFS=$'\x1f' read -r status id cur tot err; do
+        got_data=1
+        if [ -n "$err" ]; then
+            api_error="$err"
+            break
+        fi
+        if [ "$status" = "Downloading" ] && [ -n "$id" ] && [ -n "$tot" ] && [ "$tot" -gt 0 ] 2>/dev/null; then
+            layer_cur["$id"]="$cur"
+            layer_tot["$id"]="$tot"
+            local sum_cur=0 sum_tot=0 k
+            for k in "${!layer_tot[@]}"; do
+                sum_cur=$((sum_cur + layer_cur[$k]))
+                sum_tot=$((sum_tot + layer_tot[$k]))
+            done
+            if [ "$sum_tot" -gt 0 ]; then
+                local pct=$((sum_cur * 100 / sum_tot))
+                [ "$pct" -gt 100 ] && pct=100
+                if [ "$pct" != "$last_pct" ]; then
+                    last_pct="$pct"
+                    shown=1
+                    local filled=$((pct / 10)) bar="" i
+                    for ((i = 0; i < 10; i++)); do
+                        if [ "$i" -lt "$filled" ]; then bar+="▓"; else bar+="░"; fi
+                    done
+                    printf '\r   拉取：%s %d%%（%sMB / %sMB）' "$bar" "$pct" \
+                        "$(awk -v b="$sum_cur" 'BEGIN{printf "%.1f", b/1048576}')" \
+                        "$(awk -v b="$sum_tot" 'BEGIN{printf "%.1f", b/1048576}')"
+                fi
+            fi
+        fi
+    done < <(curl -s --connect-timeout 5 --unix-socket "$sock" -G -X POST \
+        --data-urlencode "fromImage=$name" --data-urlencode "tag=$tag" \
+        "http://localhost/images/create" 2>/dev/null \
+        | jq -r --unbuffered '[.status // "", .id // "", .progressDetail.current // "", .progressDetail.total // "", .error // ""] | join("\u001f")' 2>/dev/null)
+
+    if [ -n "$api_error" ] || [ "$got_data" -eq 0 ]; then
+        # API 拉取失败（可能是私有仓库认证等原因），退回普通 pull 再试一次
+        local out
+        if out=$(docker pull "$image" 2>&1); then
+            [ "$shown" -eq 1 ] && echo
+            return 0
+        fi
+        [ "$shown" -eq 1 ] && echo
+        PULL_ERROR="$out"
+        return 1
+    fi
+
+    if [ "$shown" -eq 1 ]; then
+        # 下载完成，进度行定格在 100%
+        local sum_tot=0 k
+        for k in "${!layer_tot[@]}"; do
+            sum_tot=$((sum_tot + layer_tot[$k]))
+        done
+        local tot_mb
+        tot_mb=$(awk -v b="$sum_tot" 'BEGIN{printf "%.1f", b/1048576}')
+        printf '\r   拉取：▓▓▓▓▓▓▓▓▓▓ 100%%（%sMB / %sMB）\n' "$tot_mb" "$tot_mb"
+    fi
+    return 0
+}
+
 # 更新 Docker 容器
 update_selected_containers() {
     require_docker || {
@@ -2265,8 +2361,8 @@ update_selected_containers() {
             continue
         fi
         echo "   拉取最新镜像: $image"
-        if ! pull_output=$(docker pull "$image" 2>&1); then
-            echo "   ⚠️ 拉取失败: $pull_output"
+        if ! pull_image_with_progress "$image"; then
+            echo "   ⚠️ 拉取失败: $PULL_ERROR"
             continue
         fi
 
@@ -2285,8 +2381,6 @@ update_selected_containers() {
 
             docker rm -f "$name" >/dev/null 2>&1
             # run_cmd 由 runlike 根据容器自身配置生成；用词法解析成数组执行，不经 shell 解析，命令中的 $(...) 不会被展开
-            # 批量循环内不做交互确认，改为执行前打印完整命令以便审计
-            echo "   📝 执行启动命令: $run_cmd"
             local run_args=()
             shell_split "$run_cmd" run_args
             if [ "${run_args[0]:-}" = "docker" ] && [ "${run_args[1]:-}" = "run" ] && "${run_args[@]}" >/dev/null 2>&1; then
