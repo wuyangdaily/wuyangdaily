@@ -55,8 +55,8 @@ docker run -d \
   -e UMASK=000 \
   -e AUTH_SITE=iyuu \
   -e IYUU_SIGN=123 \
-  --stop-timeout=120 \
-  --restart=always \
+  --stop-timeout 120 \
+  --restart always \
   jxxghp/moviepilot-v3:latest
 ```
 
@@ -69,8 +69,8 @@ docker run -d \
   -p 8920:8920 \
   -v /Media:/media \
   -v ~/emby/config:/config \
-  --restart=always \
-  --privileged=true \
+  --restart always \
+  --privileged true \
   amilys/embyserver:latest
 ```
 
@@ -85,9 +85,9 @@ docker run -d \
   -e PGID=1000 \
   -e TZ=Asia/Shanghai \
   -e WEBUI_PORT=8080 \
-  --restart=always \
-  --network=macvlan \
-  --ip=192.168.100.6 \
+  --restart always \
+  --network macvlan \
+  --ip 192.168.100.6 \
   linuxserver/qbittorrent:latest
 ```
 
@@ -100,7 +100,7 @@ docker run -d \
   -p 3002:3002 \
   -v ~/neko-master:/app/data \
   -e COOKIE_SECRET="$(openssl rand -hex 32)" \
-  --restart=always \
+  --restart always \
   foru17/neko-master:latest
 ```
 
@@ -113,7 +113,7 @@ docker run -d \
   -e DATA_DIR=/data \
   -e AUTO_CLEANUP_DAYS=1 \
   -e AUTO_CLEANUP_MAX_MB=10240 \
-  --restart=always \
+  --restart always \
   ghcr.io/lakr233/assppweb:latest
 ```
 
@@ -130,12 +130,12 @@ docker run -d \
   -e AUTO_UPDATE=true \
   -e EMAIL=YOUR-EMAIL \
   -e TOKEN=YOUR-TOKEN \
-  --health-cmd='curl -fsS http://127.0.0.1:5173/api.json >/dev/null || exit 1' \
-  --health-interval=20s \
-  --health-timeout=5s \
-  --health-retries=10 \
-  --health-start-period=30s \
-  --restart=always \
+  --health-cmd 'curl -fsS http://127.0.0.1:5173/api.json >/dev/null || exit 1' \
+  --health-interval 20s \
+  --health-timeout 5s \
+  --health-retries 10 \
+  --health-start-period 30s \
+  --restart always \
   newptools/go-harvest:latest
 ```
 
@@ -147,7 +147,7 @@ docker run -d \
   -p 3002:3002 \
   -v ~/sun-panel:/app/conf \
   -v /var/run/docker.sock:/var/run/docker.sock \
-  --restart=always \
+  --restart always \
   hslr/sun-panel:latest
 ```
 
@@ -161,7 +161,7 @@ docker run -d \
   -p 443:443 \
   -v ~/npm/data:/data \
   -v ~/npm/letsencrypt:/etc/letsencrypt \
-  --restart=always \
+  --restart always \
   wuyangdaily/nginx-proxy-manager:latest
 ```
 
@@ -173,7 +173,7 @@ docker run -d \
   -p 9000:9000 \
   -v ~/portainer:/data \
   -v /var/run/docker.sock:/var/run/docker.sock \
-  --restart=always \
+  --restart always \
   6053537/portainer-ce:latest
 ```
 
@@ -184,8 +184,8 @@ docker run -d \
   --name lucky \
   -v ~/lucky:/app/conf \
   -v /var/run/docker.sock:/var/run/docker.sock \
-  --restart=always \
-  --network=host \
+  --restart always \
+  --network host \
   gdy666/lucky:v3
 ```
 
@@ -198,7 +198,7 @@ docker run -d \
   -p 6888:6888 \
   -p 6888:6888/udp \
   -v ~/cloudreve:/cloudreve/data \
-  --restart=always \
+  --restart always \
   cloudreve/cloudreve:latest
 ```
 
@@ -208,7 +208,7 @@ docker run -d \
 docker run -d \
   --name wxchat \
   -p 7080:80 \
-  --restart=always \
+  --restart always \
   wuyangdaily/wxchat:latest
 ```
 
@@ -218,7 +218,7 @@ docker run -d \
 docker run -d \
   --name wechat \
   -p 7080:80 \
-  --restart=always \
+  --restart always \
   wuyangdaily/wechat:latest
 ```
 
@@ -229,7 +229,7 @@ docker run -d \
   --name komari \
   -p 25774:25774 \
   -v ~/komari:/app/data \
-  --restart=always \
+  --restart always \
   ghcr.io/nuomiiiii/lite:latest
 ```
 ## Agent（Uninstall）
@@ -260,7 +260,7 @@ docker run -d \
   -e INTERNAL_API_URL=http://localhost:3001 \
   -e PGDATA=/var/lib/postgresql/data \
   -e TRUST_PROXY=2 \
-  --restart=always \
+  --restart always \
   koalalove/moments-blog:latest
 ```
 
@@ -270,8 +270,8 @@ docker run -d \
 docker run -d \
   --name clash \
   -v ~/clash:/root/.config/mihomo \
-  --restart=always \
-  --network=host \
+  --restart always \
+  --network host \
   wuyangdaily/clash:latest
 ```
 
@@ -283,8 +283,8 @@ docker run -d \
   -v ~/sub-store:/opt/app/data \
   -e SUB_STORE_FRONTEND_BACKEND_PATH=/12345678 \
   -e SUB_STORE_CORS_ALLOWED_ORIGINS='*' \
-  --network=host \
-  --restart=always \
+  --network host \
+  --restart always \
   xream/sub-store:latest
 ```
 
@@ -293,8 +293,8 @@ docker run -d \
 ```bash
 docker run -d \
   --name miaospeed \
-  --network=host \
-  --restart=always \
+  --network host \
+  --restart always \
   airportr/miaospeed:latest \
   server -bind 0.0.0.0:8765 -path miaospeed -token 'Xwqg^flYQN' -mtls -ipv6 true
 ```
@@ -305,9 +305,9 @@ docker run -d \
 docker run -d \
   --name koipy \
   -v ~/koipy:/app/data \
-  --user=0:0 \
-  --network=host \
-  --restart=always \
+  --user 0:0 \
+  --network host \
+  --restart always \
   koipy/koipy:rust
 ```
 
@@ -335,7 +335,7 @@ docker run -d \
   -e RUSTDESK_API_RUSTDESK_API_SERVER=http://api_server:21114 \
   -e RUSTDESK_API_RUSTDESK_WS_HOST=api_server:21114 \
   -e RUSTDESK_API_KEY_FILE=/data/id_ed25519.pub \
-  --restart=always \
+  --restart always \
   lejianwen/rustdesk-server-s6:latest
 ```
 
@@ -347,8 +347,8 @@ docker run -d \
   -v ~/dockercopilot:/data \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -e secretKey=password \
-  --restart=always \
-  --network=host \
+  --restart always \
+  --network host \
   wuyangdaily/dockercopilot:latest
 ```
 
