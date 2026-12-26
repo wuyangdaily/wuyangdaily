@@ -270,13 +270,6 @@ docker run -d \
 docker run -d \
   --name clash \
   -v ~/clash:/root/.config/mihomo \
-  -e SUB_URL='https://your-subscription-url' \
-  -e SECRET=password \
-  -e ALLOW_LAN=false \
-  -e SUB_CRON='0 0 * * *' \
-  -e HTTP_PORT=7890 \
-  -e SOCKS_PORT=7891 \
-  -e MIXED_PORT=7892 \
   --restart=always \
   --network=host \
   wuyangdaily/clash:latest
