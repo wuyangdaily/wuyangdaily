@@ -314,7 +314,7 @@ rules:
   - RULE-SET,Epicgames,游戏平台+
   - RULE-SET,Garena,游戏平台+
   - RULE-SET,Gog,游戏平台+
-  - RULE-SET,HoYoverse,游戏平台+
+  - RULE-SET,MiHoYo,游戏平台+
   - RULE-SET,Nintendo,游戏平台+
   - RULE-SET,OP,游戏平台+
   - RULE-SET,PlayStation,游戏平台+
@@ -485,11 +485,11 @@ rule-providers:
     url: https://douyin.sslinks.co.in/LM-Firefly/Rules/master/Clash-RuleSet-Classical/Game/Gog.yaml
     interval: 21600
 
-  HoYoverse:
+  MiHoYo:
     type: http
     behavior: classical
-    path: ./providers/rule/Games/HoYoverse.yaml
-    url: https://douyin.sslinks.co.in/LM-Firefly/Rules/master/Clash-RuleSet-Classical/Game/HoYoverse.yaml
+    path: ./providers/rule/Games/MiHoYo.yaml
+    url: https://douyin.sslinks.co.in/LM-Firefly/Rules/master/Clash-RuleSet-Classical/Game/MiHoYo.yaml
     interval: 21600
 
   Nintendo:
